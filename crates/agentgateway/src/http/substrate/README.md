@@ -84,7 +84,8 @@ section creates. The route still needs `substrateEgress`, and the actor's
 policy still has to allow the request's authority, for example an HTTP rule for
 `llm.internal`. The gateway then answers from a provider configured under
 `llm.models` and does not dial the authority. Any other non-dynamic backend on
-an actor route is refused as before. See `poc/egress-llm-example.yaml`.
+an actor route, except an MCP backend (see below), is refused as before. See
+`poc/egress-catalog-example.yaml`.
 
 Per-actor model access is not enforced here. An actor whose policy allows the
 route's authority may call every model in `llm.models`, and the model list
@@ -94,3 +95,41 @@ authority gets the usual 403 `actor egress policy denied`.
 The gateway removes `Authorization`, `x-api-key`, `api-key` and
 `x-goog-api-key` from the actor's request, and drops a client certificate the
 policy selected, before it applies the provider's own credential.
+
+## MCP servers served by the gateway (proof of concept)
+
+The second exception: an HTTP route for actor traffic may lead to an MCP
+backend. The gateway then serves the MCP server itself and dials the backend's
+targets, not the authority the actor called.
+
+`backend: mcp:router` on a route delegates to the route group of that name,
+which the top-level `mcp:` section generates when it has `gateways`. The group
+holds the section's own route for each MCP server that has at least one
+target: one per `mcp.endpoints` entry, or the `/mcp` server when the section
+has only top-level `targets`. A request goes to the server whose path its own
+path starts with, including that server's `/.well-known/...` paths. Because
+these are the section's routes, a server's `policies` and the section's shared
+`policies` apply as they do on the section's gateway. A path under which no
+server is served gets 404 with a JSON body whose `error.code` is
+`mcp_server_not_found`. `routeGroup: mcp:router` is the same reference.
+
+The delegating route still needs `substrateEgress`, and the actor's policy
+still has to allow the request's authority, for example an HTTP rule for
+`mcp.internal`. Per-actor server access is not enforced here: an actor whose
+policy allows the authority may call every server in the group. An actor whose
+policy does not allow it gets 403 `actor egress policy denied`, whether or not
+the path names a server.
+
+Before the MCP backend handles an actor's request, the gateway drops the dial
+override to the authorized authority and a client certificate the policy
+selected. Each call to a target would otherwise carry them. The caller's
+`Authorization` header is kept, so a server can authenticate the caller
+itself; `backendAuth` in a target's `policies` replaces it with a credential
+the gateway holds.
+
+With `config.storage.mode: hybrid` the `llm:` and `mcp:` sections can be empty
+in the file. A stored `llm.model` joins `llm.models`, and a stored
+`mcp.target` whose value has `endpoint: /<name>/mcp` joins the server at that
+path, which `mcp:router` serves as soon as the gateway reloads. Removing a
+server's last target removes it from the group. See
+`poc/egress-catalog-example.yaml`.

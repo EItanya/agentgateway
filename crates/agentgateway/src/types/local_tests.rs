@@ -3170,3 +3170,138 @@ frontendPolicies:
 		.expect("a rotation of the root certificate is published")
 		.unwrap();
 }
+
+fn route_group_keys(normalized: &NormalizedLocalConfig, group: &str) -> Vec<String> {
+	normalized
+		.route_groups
+		.iter()
+		.find(|(key, _)| key.as_str() == group)
+		.map(|(_, routes)| routes.iter().map(|route| route.key.to_string()).collect())
+		.unwrap_or_else(|| panic!("no route group {group}"))
+}
+
+/// PROOF OF CONCEPT: `mcp:router` holds the servers of the `mcp:` section that have targets, and
+/// `backend: mcp:router` delegates a route to it.
+#[tokio::test]
+async fn mcp_router_route_group_holds_the_servers_that_have_targets() {
+	let normalized = normalize_test_yaml(
+		r#"
+gateways:
+  catalog-loopback:
+    port: 15400
+    bindAddress: 127.0.0.1
+mcp:
+  gateways: catalog-loopback
+  endpoints:
+  - path: /time/mcp
+    targets:
+    - name: time
+      stdio:
+        cmd: uvx
+  - path: /settings-only/mcp
+    prefixMode: always
+binds:
+- port: 8080
+  listeners:
+  - routes:
+    - name: mcp-internal
+      hostnames:
+      - mcp.internal
+      backends:
+      - backend: mcp:router
+"#,
+	)
+	.await
+	.expect("config with an mcp:router route should load");
+
+	assert_eq!(
+		route_group_keys(&normalized, "mcp:router"),
+		["mcp:/time/mcp", "mcp:router:not-found"]
+	);
+	let route = normalized
+		.listener_routes
+		.iter()
+		.flat_map(|(_, routes)| routes)
+		.find(|route| route.name.name.as_str() == "mcp-internal")
+		.expect("the delegating route");
+	assert!(matches!(
+		&route.backends[0].target,
+		RouteBackendTarget::RouteGroup(group) if group.as_str() == "mcp:router"
+	));
+	// The section's own routes are unchanged: every endpoint is still served on its gateway.
+	let attached = normalized
+		.listener_routes
+		.iter()
+		.find(|(listener, _)| listener.as_str() == "gateway/catalog-loopback")
+		.map(|(_, routes)| {
+			routes
+				.iter()
+				.map(|route| route.key.as_str())
+				.collect::<Vec<_>>()
+		})
+		.expect("catalog-loopback listener routes");
+	assert_eq!(
+		attached,
+		[
+			"gateway/catalog-loopback/mcp:/time/mcp",
+			"gateway/catalog-loopback/mcp:/settings-only/mcp"
+		]
+	);
+}
+
+/// PROOF OF CONCEPT: the `llm:` and `mcp:` sections of Substrate's egress gateway config hold no
+/// model and no server; those come from the config store.
+#[tokio::test]
+async fn empty_llm_and_mcp_sections_attached_to_a_gateway_load() {
+	let normalized = normalize_test_yaml(
+		r#"
+gateways:
+  catalog-loopback:
+    port: 15400
+    bindAddress: 127.0.0.1
+llm:
+  gateways: catalog-loopback
+mcp:
+  gateways: catalog-loopback
+"#,
+	)
+	.await
+	.expect("sections without models or servers should load");
+
+	// Neither section opens its default port.
+	assert_eq!(
+		normalized
+			.binds
+			.iter()
+			.map(|bind| bind.address.to_string())
+			.collect::<Vec<_>>(),
+		["127.0.0.1:15400"]
+	);
+	assert_eq!(
+		route_group_keys(&normalized, "mcp:router"),
+		["mcp:router:not-found"]
+	);
+	assert!(normalized.backends.iter().any(
+		|backend| matches!(&backend.backend, Backend::LLMRouter(name, _) if name.name.as_str() == "llm:router")
+	));
+}
+
+#[tokio::test]
+async fn mcp_router_route_group_name_is_reserved() {
+	let err = normalize_test_yaml(
+		r#"
+gateways:
+  catalog-loopback:
+    port: 15400
+mcp:
+  gateways: catalog-loopback
+routeGroups:
+- name: mcp:router
+  routes: []
+"#,
+	)
+	.await
+	.expect_err("a route group named mcp:router should be rejected");
+
+	assert!(err.to_string().contains("routeGroups.mcp:router"), "{err}");
+}

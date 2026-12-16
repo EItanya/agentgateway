@@ -50,6 +50,10 @@ type LocalTransformationPolicy = LocalExplicitOrConditional<Transformation>;
 type LocalMcpGuardrails = crate::mcp::guardrails::McpGuardrails;
 const DEFAULT_LLM_PORT: u16 = 4000;
 const DEFAULT_MCP_PORT: u16 = 3000;
+/// PROOF OF CONCEPT: the route group holding one route per MCP server that the top-level `mcp:`
+/// section serves. A route elsewhere delegates to it with `backend: mcp:router`, by analogy with
+/// `llm:router`, and so serves every server of the section, whichever is added or removed later.
+const MCP_ROUTER: &str = "mcp:router";
 
 /// Build the base configuration used by a standalone agentgateway instance.
 pub fn default_standalone_config(database_url: &str) -> serde_json::Value {
@@ -1776,6 +1780,16 @@ impl LocalAIBackend {
 }
 
 impl LocalBackend {
+	/// The route group this backend delegates to. `backend: mcp:router` names the route group the
+	/// `mcp:` section generates.
+	fn route_group(&self) -> Option<&RouteGroupKey> {
+		match self {
+			LocalBackend::RouteGroup(rg) => Some(rg),
+			LocalBackend::Backend(name) if name.as_str() == MCP_ROUTER => Some(name),
+			_ => None,
+		}
+	}
+
 	async fn make_mcp_backend(
 		b: Backend,
 		policies: Option<SimpleLocalBackendPolicies>,
@@ -3375,6 +3389,7 @@ async fn convert(
 	let mut all_binds = vec![];
 	let mut all_listener_routes = vec![];
 	let mut all_listener_tcp_routes = vec![];
+	let mut all_route_groups = vec![];
 	let gateway_refs = Box::pin(convert_gateways(
 		resources,
 		config,
@@ -3617,7 +3632,7 @@ async fn convert(
 			all_policies.extend_from_slice(&mcp_policies);
 			all_backends.extend_from_slice(&mcp_backends);
 		} else {
-			let mcp_backends = Box::pin(convert_attached_mcp(
+			let (mcp_backends, router_routes) = Box::pin(convert_attached_mcp(
 				resources,
 				config,
 				gateway.clone(),
@@ -3628,6 +3643,7 @@ async fn convert(
 			))
 			.await?;
 			all_backends.extend(mcp_backends);
+			all_route_groups.push((strng::new(MCP_ROUTER), router_routes));
 		}
 	}
 	if let Some(ui_config) = ui {
@@ -3643,9 +3659,11 @@ async fn convert(
 	}
 
 	// Convert route groups
-	let mut all_route_groups = vec![];
 	for rg in route_groups {
 		let rg_key = rg.name.clone();
+		if all_route_groups.iter().any(|(key, _)| *key == rg_key) {
+			bail!("routeGroups.{rg_key} is defined more than once, or is reserved by the mcp section");
+		}
 		let mut routes = vec![];
 		for (idx, lr) in rg.routes.into_iter().enumerate() {
 			let route_group_listener_key: ListenerKey = strng::format!("routegroup/{rg_key}");
@@ -4283,11 +4301,13 @@ async fn convert_attached_mcp(
 	gateway_refs: &LocalGatewayReferences,
 	reserved_paths: &[(Strng, &str)],
 	all_listener_routes: &mut Vec<(ListenerKey, Vec<Route>)>,
-) -> anyhow::Result<Vec<BackendWithPolicies>> {
+) -> anyhow::Result<(Vec<BackendWithPolicies>, Vec<Route>)> {
 	let listeners =
 		resolve_gateway_references(gateway_refs, &mcp_config.gateways, GatewayRouteKind::Http)?;
 	let mut endpoints = std::mem::take(&mut mcp_config.endpoints);
 	let mut routes = Vec::new();
+	// The routes of the `mcp:router` route group: the routes of the servers that have targets.
+	let mut router_routes = Vec::new();
 	let mut mcp_backends = Vec::new();
 	// The top-level targets are the targets of the /mcp endpoint.
 	if !endpoints.is_empty() && !mcp_config.backend.targets.is_empty() {
@@ -4312,12 +4332,16 @@ async fn convert_attached_mcp(
 	let shared_backend = mcp_config.backend.clone();
 	let shared_policies = mcp_config.policies.clone();
 	if endpoints.is_empty() {
+		let has_targets = !mcp_config.backend.targets.is_empty();
 		let (_bind, default_routes, policies, backends) = Box::pin(convert_mcp_config(
 			resources, config, gateway, mcp_config, true,
 		))
 		.await?;
 		if !policies.is_empty() {
 			bail!("internal error: attached mcp generated targeted policies");
+		}
+		if has_targets {
+			router_routes.extend(default_routes.iter().cloned());
 		}
 		routes.extend(default_routes);
 		mcp_backends.extend(backends);
@@ -4388,6 +4412,7 @@ async fn convert_attached_mcp(
 			method: None,
 			query: vec![],
 		};
+		let has_targets = !targets.is_empty();
 		routes.push(Route {
 			key: route_key,
 			service_key: None,
@@ -4419,6 +4444,9 @@ async fn convert_attached_mcp(
 			llm_router: None,
 			inline_policies: resolved_policies.route_policies,
 		});
+		if has_targets {
+			router_routes.extend(routes.last().cloned());
+		}
 		let backend = LocalMcpBackend {
 			targets,
 			stateful_mode: stateful_mode.unwrap_or_else(|| shared_backend.stateful_mode.clone()),
@@ -4443,7 +4471,42 @@ async fn convert_attached_mcp(
 			scoped_routes(&listener_key, routes.clone()),
 		);
 	}
-	Ok(mcp_backends)
+	router_routes.push(mcp_router_not_found_route()?);
+	Ok((mcp_backends, router_routes))
+}
+
+/// The route of the `mcp:router` route group that answers a path no MCP server is served under.
+/// Any server's route is a longer match and wins.
+fn mcp_router_not_found_route() -> anyhow::Result<Route> {
+	let name = strng::format!("{MCP_ROUTER}:not-found");
+	Ok(Route {
+		key: name.clone(),
+		service_key: None,
+		service_port: 0,
+		name: RouteName {
+			name,
+			namespace: strng::new("internal"),
+			rule_name: None,
+			kind: None,
+		},
+		hostnames: vec![],
+		matches: default_matches(),
+		backends: vec![],
+		llm_router: None,
+		inline_policies: vec![TrafficPolicy::DirectResponse(RequestPolicy::single(
+			filters::DirectResponse {
+				body: bytes::Bytes::from_static(
+					br#"{"error":{"code":"mcp_server_not_found","message":"no MCP server is served at this path"}}"#,
+				),
+				body_expression: None,
+				headers: vec![(
+					::http::header::CONTENT_TYPE,
+					Arc::new(cel::Expression::new_strict("'application/json'")?),
+				)],
+				status: ::http::StatusCode::NOT_FOUND,
+			},
+		))],
+	})
 }
 
 async fn convert_attached_ui(
@@ -5714,9 +5777,7 @@ pub async fn convert_route(
 		)
 	});
 	// Delegated routes apply the filter against the child route's match, which is not known here.
-	let delegates = backends
-		.iter()
-		.any(|b| matches!(b.backend, LocalBackend::RouteGroup(_)));
+	let delegates = backends.iter().any(|b| b.backend.route_group().is_some());
 	if uses_prefix_rewrite
 		&& !delegates
 		&& let Some(m) = matches
@@ -5743,9 +5804,10 @@ pub async fn convert_route(
 			None => Vec::new(),
 		};
 		let be_name = local_name(backend_key.clone());
-		let target = match &b.backend {
-			LocalBackend::RouteGroup(rg) => RouteBackendTarget::RouteGroup(rg.clone()),
-			other => {
+		let target = match b.backend.route_group() {
+			Some(rg) => RouteBackendTarget::RouteGroup(rg.clone()),
+			None => {
+				let other = &b.backend;
 				let bref = match other {
 					LocalBackend::Service { name, port } => BackendReference::Service {
 						name: name.clone(),

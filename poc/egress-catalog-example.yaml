@@ -1,0 +1,107 @@
+# PROOF OF CONCEPT: what to add to Substrate's egress gateway config
+# (ConfigMap atenet-egress-agentgateway-substrate-config, key config.yaml) so that the
+# egress gateway itself answers, for actors,
+#
+#   http://llm.internal/v1/...          the models of its catalog
+#   http://mcp.internal/<entry>/mcp     the MCP servers of its catalog
+#
+# The catalog is not in this file. It is kept in the gateway's config store (a database)
+# and written through the gateway's REST API; see the end of this file. The file only
+# switches the store on and gives the catalog a place to attach.
+#
+# This file is a fragment, not a config. It holds four additions, one per top-level key
+# of the stock config. Nothing in the stock config is changed or removed.
+#
+# The gateway expands $NAME from its environment when it loads this file, and refuses to
+# load when a name is unset. Give the agentgateway container:
+#
+#   AGW_DATABASE_URL   postgres://... for a shared catalog. Any other value is a SQLite
+#                      file, which only one gateway replica can use.
+
+# 1. Under the existing top-level `config:`. The database holds the catalog; `hybrid`
+# lays the stored entries over this file. A gateway reloads when the store changes. With
+# PostgreSQL every replica is notified; with SQLite only the replica that was written to.
+config:
+  database:
+    url: "$AGW_DATABASE_URL"
+  storage:
+    mode: hybrid
+
+# 2. Under the existing top-level `gateways:`, next to `egress:`.
+#
+# The `llm:` and `mcp:` sections must attach to a gateway, or they open ports 4000 and
+# 3000 on every address. This gateway exists only to hold them. It listens on loopback,
+# and under the stock `frontendPolicies.connect.mode: tunnel` it answers a plain request
+# with 405, so it serves nothing. An actor's CONNECT cannot select it either: tunnel
+# re-entry only matches binds on an unspecified address. Any free port will do.
+gateways:
+  catalog-loopback:
+    port: 15400
+    bindAddress: 127.0.0.1
+
+# 3. Two new top-level keys, both empty: the models and the MCP servers come from the
+# store. A stored `llm.model` joins `llm.models`. A stored `mcp.target` with an
+# `endpoint` joins the MCP server served under that path. Entries written here, as
+# `llm.models` and `mcp.endpoints`, are served too, and the store cannot change them.
+#
+# Every actor whose egress policy has a host rule for llm.internal may call every model,
+# and every actor with a rule for mcp.internal may call every MCP server: the gateway
+# keeps no per-actor list.
+llm:
+  gateways: catalog-loopback
+mcp:
+  gateways: catalog-loopback
+
+# 4. Two more routes in the existing internal bind (`binds: - mode: internal`), in the
+# `routes:` list of its `protocol: HTTP` listener, next to the stock route with the
+# dynamic backend. Order does not matter: the hostname selects the route.
+#
+# `llm:router` is the model router backend of the `llm:` section. `mcp:router` is the
+# route group of the `mcp:` section: it sends a request to the MCP server whose path the
+# request path starts with, and answers 404 when there is none.
+# `*egressPolicy` is the anchor the stock config defines on its HTTPS listener. If your
+# copy has no such anchor, repeat the `substrateEgress` block of the stock HTTP route.
+binds:
+- mode: internal
+  protocol: AUTO
+  listeners:
+  - protocol: HTTP
+    routes:
+    - name: llm-internal
+      hostnames:
+      - llm.internal
+      backends:
+      - backend: llm:router
+      policies:
+        substrateEgress: *egressPolicy
+    - name: mcp-internal
+      hostnames:
+      - mcp.internal
+      backends:
+      - backend: mcp:router
+      policies:
+        substrateEgress: *egressPolicy
+
+# The catalog is written through the REST API of the gateway's admin server (ADMIN_ADDR,
+# localhost:15000 by default). Each call creates or replaces the resources it names.
+#
+#   An MCP server with one upstream, reached at http://mcp.internal/github/mcp:
+#
+#     PUT /api/config/resources/mcp.target
+#     {"resources": [{"value": {
+#       "name": "github", "endpoint": "/github/mcp",
+#       "mcp": {"host": "https://mcp.example.com/mcp"}}}]}
+#
+#   A model named gpt-5, reached at http://llm.internal/v1/chat/completions. The upstream
+#   receives the same name unless params.model is set. `apiKey` may name a variable of
+#   the gateway's environment; `baseUrl` is taken as written and holds the path prefix:
+#
+#     PUT /api/config/resources/llm.model
+#     {"resources": [{"value": {
+#       "name": "gpt-5", "provider": "openAI",
+#       "params": {"baseUrl": "https://api.openai.com/v1", "apiKey": "$OPENAI_API_KEY"}}}]}
+#
+#   Remove them again. An ID is one path segment, so the `/` of an endpoint is escaped:
+#
+#     DELETE /api/config/resources/mcp.target/%2Fgithub%2Fmcp:github
+#     DELETE /api/config/resources/llm.model/gpt-5

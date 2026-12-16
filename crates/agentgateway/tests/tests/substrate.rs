@@ -3792,8 +3792,8 @@ async fn substrate_egress_accepts_valid_actor_connect_before_protocol_detection(
 
 /// PROOF OF CONCEPT: serves an actor's egress policy that the test replaces between requests.
 #[derive(Clone)]
-struct ReplaceablePolicyHandler {
-	policy: Arc<StdMutex<EgressPolicy>>,
+pub(in crate::tests) struct ReplaceablePolicyHandler {
+	pub(in crate::tests) policy: Arc<StdMutex<EgressPolicy>>,
 }
 
 #[async_trait::async_trait]
@@ -3823,12 +3823,31 @@ impl ateapimock::Handler for ReplaceablePolicyHandler {
 }
 
 /// Sends one request from the actor through a new egress tunnel to `port`.
-async fn actor_tunnel_request(
+pub(in crate::tests) async fn actor_tunnel_request(
 	gateway: &TestBind,
 	outer_bind: &str,
 	port: u16,
 	request: ::http::Request<Body>,
 ) -> (StatusCode, Value) {
+	let (status, _, body) = actor_tunnel_response(gateway, outer_bind, port, request).await;
+	let body = serde_json::from_slice(&body)
+		.unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+	(status, body)
+}
+
+/// Like [`actor_tunnel_request`], returning the response headers and the body as received.
+async fn actor_tunnel_response(
+	gateway: &TestBind,
+	outer_bind: &str,
+	port: u16,
+	request: ::http::Request<Body>,
+) -> (StatusCode, HeaderMap, bytes::Bytes) {
+	let io = actor_tunnel(gateway, outer_bind, port).await;
+	actor_exchange(io, request).await
+}
+
+/// Opens an egress tunnel from the actor to `port`.
+async fn actor_tunnel(gateway: &TestBind, outer_bind: &str, port: u16) -> tokio::io::DuplexStream {
 	let mut io = gateway.serve_tunnel_with_tls_info(
 		strng::new(outer_bind),
 		Some(TLSConnectionInfo {
@@ -3854,7 +3873,14 @@ async fn actor_tunnel_request(
 		response.extend_from_slice(&buf[..n]);
 	}
 	assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK\r\n"));
+	io
+}
 
+/// Sends one request over what the actor has inside its tunnel: the tunnel itself, or TLS in it.
+async fn actor_exchange(
+	io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	request: ::http::Request<Body>,
+) -> (StatusCode, HeaderMap, bytes::Bytes) {
 	let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
 		.await
 		.unwrap();
@@ -3864,13 +3890,12 @@ async fn actor_tunnel_request(
 		.expect("timed out waiting for the tunneled response")
 		.unwrap();
 	let status = response.status();
+	let headers = response.headers().clone();
 	let body = read_body_raw(Body::new(response.into_body())).await;
-	let body = serde_json::from_slice(&body)
-		.unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
-	(status, body)
+	(status, headers, body)
 }
 
-fn actor_completions_request(model: &str) -> ::http::Request<Body> {
+pub(in crate::tests) fn actor_completions_request(model: &str) -> ::http::Request<Body> {
 	::http::Request::builder()
 		.method(Method::POST)
 		.uri("/v1/chat/completions")
@@ -3889,7 +3914,7 @@ fn actor_completions_request(model: &str) -> ::http::Request<Body> {
 		.unwrap()
 }
 
-fn actor_get_request(host: &str, path: &str) -> ::http::Request<Body> {
+pub(in crate::tests) fn actor_get_request(host: &str, path: &str) -> ::http::Request<Body> {
 	::http::Request::builder()
 		.method(Method::GET)
 		.uri(path)
@@ -3899,7 +3924,7 @@ fn actor_get_request(host: &str, path: &str) -> ::http::Request<Body> {
 		.unwrap()
 }
 
-/// PROOF OF CONCEPT. The config has the shape of `poc/egress-llm-example.yaml` merged into
+/// PROOF OF CONCEPT. The config has the shape of `poc/egress-catalog-example.yaml` merged into
 /// Substrate's egress gateway config, without TLS and with test addresses.
 ///
 /// The egress policy's host rule for `llm.internal` is the only gate. Nothing here limits which
@@ -4090,4 +4115,552 @@ binds:
 		assert_eq!(body, "actor egress policy denied");
 	}
 	assert_eq!(upstream_requests().await.len(), 3);
+}
+
+/// PROOF OF CONCEPT: a minimal MCP server over Streamable HTTP that answers in plain JSON. It has
+/// one tool, `echo`, whose result names the server, and answers the OAuth metadata paths.
+pub(in crate::tests) async fn mcp_server_mock(name: &'static str) -> MockServer {
+	let server = MockServer::start().await;
+	Mock::given(wiremock::matchers::method("POST"))
+		.respond_with(move |request: &wiremock::Request| {
+			let message: Value = serde_json::from_slice(&request.body).unwrap();
+			let result = match message["method"].as_str().unwrap_or_default() {
+				_ if message.get("id").is_none() => return ResponseTemplate::new(202),
+				"initialize" => json!({
+					"protocolVersion": message["params"]["protocolVersion"],
+					"capabilities": {"tools": {}},
+					"serverInfo": {"name": name, "version": "1"},
+				}),
+				"tools/list" => json!({"tools": [{
+					"name": "echo",
+					"description": format!("echo from {name}"),
+					"inputSchema": {"type": "object"},
+				}]}),
+				"tools/call" => json!({"content": [{
+					"type": "text",
+					"text": format!("{name}:{}", message["params"]["name"].as_str().unwrap()),
+				}]}),
+				_ => {
+					return ResponseTemplate::new(200).set_body_json(json!({
+						"jsonrpc": "2.0",
+						"id": message["id"],
+						"error": {"code": -32601, "message": "method not found"},
+					}));
+				},
+			};
+			ResponseTemplate::new(200).set_body_json(json!({
+				"jsonrpc": "2.0",
+				"id": message["id"],
+				"result": result,
+			}))
+		})
+		.mount(&server)
+		.await;
+	Mock::given(wiremock::matchers::method("GET"))
+		.and(wiremock::matchers::path_regex("^/\\.well-known/.*"))
+		.respond_with(move |_: &wiremock::Request| {
+			ResponseTemplate::new(200).set_body_json(json!({"resource": name}))
+		})
+		.mount(&server)
+		.await;
+	// No server-initiated stream.
+	Mock::given(wiremock::matchers::method("GET"))
+		.respond_with(ResponseTemplate::new(405))
+		.mount(&server)
+		.await;
+	server
+}
+
+/// The JSON-RPC messages `server` received for `method`, with the headers they arrived with.
+pub(in crate::tests) async fn mcp_calls_received(
+	server: &MockServer,
+	method: &str,
+) -> Vec<(HeaderMap, Value)> {
+	server
+		.received_requests()
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|request| request.method == Method::POST)
+		.map(|request| {
+			let message: Value = serde_json::from_slice(&request.body).unwrap();
+			(request.headers, message)
+		})
+		.filter(|(_, message)| message["method"] == method)
+		.collect()
+}
+
+/// An MCP session an actor holds with the server the gateway serves at `http://<host><path>`.
+pub(in crate::tests) struct ActorMcpSession<'a> {
+	gateway: &'a TestBind,
+	outer_bind: &'a str,
+	path: &'a str,
+	authorization: &'a str,
+	/// The actor calls `https://`, which the gateway intercepts, rather than `http://`.
+	https: bool,
+	session: Option<String>,
+	next_id: u64,
+}
+
+impl<'a> ActorMcpSession<'a> {
+	/// Sends `initialize`, returning the session and the response to it. Each message travels
+	/// through its own egress tunnel.
+	pub(in crate::tests) async fn initialize(
+		gateway: &'a TestBind,
+		outer_bind: &'a str,
+		path: &'a str,
+		authorization: &'a str,
+	) -> (Self, StatusCode, Value) {
+		Self::initialize_over(gateway, outer_bind, path, authorization, false).await
+	}
+
+	async fn initialize_over(
+		gateway: &'a TestBind,
+		outer_bind: &'a str,
+		path: &'a str,
+		authorization: &'a str,
+		https: bool,
+	) -> (Self, StatusCode, Value) {
+		let mut session = Self {
+			gateway,
+			outer_bind,
+			path,
+			authorization,
+			https,
+			session: None,
+			next_id: 0,
+		};
+		let (status, body) = session
+			.request(
+				"initialize",
+				json!({
+					"protocolVersion": "2025-06-18",
+					"capabilities": {},
+					"clientInfo": {"name": "sandbox", "version": "1"},
+				}),
+			)
+			.await;
+		if status == StatusCode::OK {
+			let (status, body) = session
+				.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+				.await;
+			assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+		}
+		(session, status, body)
+	}
+
+	pub(in crate::tests) async fn request(
+		&mut self,
+		method: &str,
+		params: Value,
+	) -> (StatusCode, Value) {
+		self.next_id += 1;
+		self
+			.send(json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}))
+			.await
+	}
+
+	/// The names of the tools the server lists.
+	pub(in crate::tests) async fn tool_names(&mut self) -> Vec<String> {
+		let (status, body) = self.request("tools/list", json!({})).await;
+		assert_eq!(status, StatusCode::OK, "{body}");
+		let mut names = body["result"]["tools"]
+			.as_array()
+			.unwrap_or_else(|| panic!("no tools in {body}"))
+			.iter()
+			.map(|tool| tool["name"].as_str().unwrap().to_owned())
+			.collect::<Vec<_>>();
+		names.sort_unstable();
+		names
+	}
+
+	/// Calls `tool`, returning the text of its result.
+	pub(in crate::tests) async fn call_tool(&mut self, tool: &str) -> String {
+		let (status, body) = self
+			.request("tools/call", json!({"name": tool, "arguments": {}}))
+			.await;
+		assert_eq!(status, StatusCode::OK, "{body}");
+		body["result"]["content"][0]["text"]
+			.as_str()
+			.unwrap_or_else(|| panic!("no tool result in {body}"))
+			.to_owned()
+	}
+
+	async fn send(&mut self, message: Value) -> (StatusCode, Value) {
+		let mut request = ::http::Request::builder()
+			.method(Method::POST)
+			.uri(self.path)
+			.header(header::HOST, "mcp.internal")
+			.header(header::AUTHORIZATION, self.authorization)
+			.header(header::CONTENT_TYPE, "application/json")
+			.header(header::ACCEPT, "application/json, text/event-stream");
+		if let Some(session) = &self.session {
+			request = request
+				.header("mcp-session-id", session)
+				.header("mcp-protocol-version", "2025-06-18");
+		}
+		let request = request.body(Body::from(message.to_string())).unwrap();
+		let (status, headers, body) = if self.https {
+			let io = actor_tunnel(self.gateway, self.outer_bind, 443).await;
+			// The gateway's test certificate is not issued for the name the actor calls.
+			let tls: agentgateway::http::backendtls::BackendTLS =
+				agentgateway::http::backendtls::ResolvedBackendTLS {
+					root: Some(include_bytes!("../../../../examples/mcp-tls/certs/ca-cert.pem").to_vec()),
+					insecure_host: true,
+					alpn: Some(vec!["http/1.1".to_owned()]),
+					..Default::default()
+				}
+				.try_into()
+				.unwrap();
+			let io = tokio_rustls::TlsConnector::from(tls.base_config().config)
+				.connect("mcp.internal".try_into().unwrap(), io)
+				.await
+				.unwrap();
+			actor_exchange(io, request).await
+		} else {
+			actor_tunnel_response(self.gateway, self.outer_bind, 80, request).await
+		};
+		if let Some(session) = headers.get("mcp-session-id") {
+			self.session = Some(session.to_str().unwrap().to_owned());
+		}
+		let text = String::from_utf8_lossy(&body);
+		// The gateway answers a request either in JSON or as an event stream that ends with the answer.
+		let json = text
+			.lines()
+			.filter_map(|line| line.strip_prefix("data:"))
+			.filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+			.next_back()
+			.or_else(|| serde_json::from_slice(&body).ok())
+			.unwrap_or_else(|| Value::String(text.into_owned()));
+		(status, json)
+	}
+}
+
+/// PROOF OF CONCEPT. The config has the shape of `poc/egress-catalog-example.yaml` merged into
+/// Substrate's egress gateway config, without TLS, with test addresses, and with the MCP servers in
+/// the file rather than in the config store.
+///
+/// The egress policy's host rule for `mcp.internal` is the only gate. Nothing here limits which
+/// of the gateway's MCP servers an actor may call.
+#[tokio::test]
+async fn substrate_egress_serves_gateway_mcp_servers_to_actors_allowed_the_mcp_host() {
+	const EGRESS_BIND: &str = "bind/15033";
+	const CALLER_TOKEN: &str = "Bearer caller-token";
+	let alpha = mcp_server_mock("alpha").await;
+	let beta = mcp_server_mock("beta").await;
+	let rules = vec![protos::ateapi::EgressRule {
+		http: Some(protos::ateapi::HttpRule {
+			hostnames: vec!["mcp.internal".to_owned()],
+			..Default::default()
+		}),
+		..Default::default()
+	}];
+	let policy = Arc::new(StdMutex::new(EgressPolicy {
+		rules: rules.clone(),
+		..Default::default()
+	}));
+	let api = ateapimock::AteApiMock::new({
+		let policy = policy.clone();
+		move || ReplaceablePolicyHandler {
+			policy: policy.clone(),
+		}
+	})
+	.spawn()
+	.await;
+	let config = format!(
+		r#"
+frontendPolicies:
+  connect:
+    mode: tunnel
+  substrateEgressActorResolution:
+    host: {api}
+gateways:
+  egress:
+    port: 15033
+    bindAddress: 127.0.0.1
+  catalog-loopback:
+    port: 15034
+    bindAddress: 127.0.0.1
+mcp:
+  gateways: catalog-loopback
+  endpoints:
+  - path: /solo/mcp
+    targets:
+    - name: alpha
+      mcp:
+        host: http://localhost:{alpha}/mcp
+  - path: /merged/mcp
+    targets:
+    - name: alpha
+      mcp:
+        host: http://localhost:{alpha}/mcp
+    - name: beta
+      mcp:
+        host: http://localhost:{beta}/mcp
+      policies:
+        backendAuth:
+          key: gateway-held-token
+binds:
+- mode: internal
+  protocol: AUTO
+  listeners:
+  - protocol: HTTP
+    routes:
+    - backends:
+      - dynamic: {{}}
+      policies:
+        substrateEgress: &egressPolicy
+          host: {api}
+    - name: mcp-internal
+      hostnames:
+      - mcp.internal
+      backends:
+      - backend: mcp:router
+      policies:
+        substrateEgress: *egressPolicy
+"#,
+		api = api.address,
+		alpha = alpha.address().port(),
+		beta = beta.address().port(),
+	);
+	let gateway = crate::tests::llm::setup_local_llm_config(&config).await;
+
+	// An entry with one server: the gateway dials the server itself and lists its tools unprefixed.
+	let (mut solo, status, body) =
+		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/solo/mcp", CALLER_TOKEN).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(solo.tool_names().await, ["echo"]);
+	assert_eq!(solo.call_tool("echo").await, "alpha:echo");
+	assert!(mcp_calls_received(&beta, "initialize").await.is_empty());
+
+	// An entry with two servers is one merged server: each tool carries its server's name, and a
+	// call reaches the server that owns the tool.
+	let (mut merged, status, body) =
+		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/merged/mcp", CALLER_TOKEN).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(merged.tool_names().await, ["alpha_echo", "beta_echo"]);
+	assert_eq!(merged.call_tool("alpha_echo").await, "alpha:echo");
+	assert_eq!(merged.call_tool("beta_echo").await, "beta:echo");
+	let alpha_calls = mcp_calls_received(&alpha, "tools/call").await;
+	let beta_calls = mcp_calls_received(&beta, "tools/call").await;
+	assert_eq!(alpha_calls.len(), 2);
+	assert_eq!(beta_calls.len(), 1);
+	// The servers are called with their own tool names.
+	assert_eq!(alpha_calls[1].1["params"]["name"], "echo");
+	assert_eq!(beta_calls[0].1["params"]["name"], "echo");
+
+	// The caller's own token reaches a server the gateway holds no credential for. Where the
+	// gateway holds one, it replaces the caller's.
+	for request in alpha.received_requests().await.unwrap() {
+		assert_eq!(request.headers[header::AUTHORIZATION], CALLER_TOKEN);
+		// The server is dialed by its own name, not by the name the actor called.
+		assert_eq!(request.headers[header::HOST], "localhost");
+	}
+	let beta_requests = beta.received_requests().await.unwrap();
+	assert!(!beta_requests.is_empty());
+	for request in beta_requests {
+		assert_eq!(
+			request.headers[header::AUTHORIZATION],
+			"Bearer gateway-held-token"
+		);
+	}
+
+	// A single-server entry forwards OAuth metadata requests to the server.
+	let (status, body) = actor_tunnel_request(
+		&gateway,
+		EGRESS_BIND,
+		80,
+		actor_get_request(
+			"mcp.internal",
+			"/.well-known/oauth-protected-resource/solo/mcp",
+		),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body["resource"], "alpha");
+
+	// A path no server is served under.
+	let (_, status, body) =
+		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/absent/mcp", CALLER_TOKEN).await;
+	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+	assert_eq!(body["error"]["code"], "mcp_server_not_found", "{body}");
+
+	// An actor whose policy has no rule for `mcp.internal` is denied by the egress policy itself,
+	// whether or not a server is served under the path.
+	let alpha_requests = alpha.received_requests().await.unwrap().len();
+	policy.lock().unwrap().rules = vec![];
+	for path in ["/solo/mcp", "/absent/mcp"] {
+		let (_, status, body) =
+			ActorMcpSession::initialize(&gateway, EGRESS_BIND, path, CALLER_TOKEN).await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+		assert_eq!(body, "actor egress policy denied");
+	}
+	assert_eq!(
+		alpha.received_requests().await.unwrap().len(),
+		alpha_requests
+	);
+}
+
+/// PROOF OF CONCEPT: an actor's egress policy that selects an actor certificate, and the issuer
+/// of that certificate.
+#[derive(Clone)]
+struct ActorCertificatePolicyHandler {
+	policy: EgressPolicy,
+	ca: Arc<rcgen::Issuer<'static, rcgen::KeyPair>>,
+	minted: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ateapimock::Handler for ActorCertificatePolicyHandler {
+	async fn get_actor(
+		&mut self,
+		_request: &protos::ateapi::GetActorRequest,
+	) -> Result<Actor, tonic::Status> {
+		Ok(Actor {
+			metadata: Some(ResourceMetadata {
+				uid: "uid-1".to_owned(),
+				..Default::default()
+			}),
+			status: Some(ActorStatus {
+				state: ActorState::Running as i32,
+				worker_assignment: None,
+			}),
+		})
+	}
+
+	async fn get_actor_egress_policy(
+		&mut self,
+		_request: &protos::ateapi::GetActorEgressPolicyRequest,
+	) -> Result<EgressPolicy, tonic::Status> {
+		Ok(self.policy.clone())
+	}
+
+	async fn mint_actor_certificate(
+		&mut self,
+		request: &protos::ateapi::MintActorCertificateRequest,
+	) -> Result<protos::ateapi::MintActorCertificateResponse, tonic::Status> {
+		let actor = request.actor.as_ref().unwrap();
+		let mut csr = rcgen::CertificateSigningRequestParams::from_der(
+			&request.certificate_signing_request.as_slice().into(),
+		)
+		.unwrap();
+		csr.params.subject_alt_names.push(rcgen::SanType::URI(
+			format!(
+				"spiffe://substrate-actor.local/actor/{}/{}",
+				actor.atespace, actor.name
+			)
+			.try_into()
+			.unwrap(),
+		));
+		csr.params.not_before = std::time::SystemTime::now().into();
+		csr.params.not_after = csr.params.not_before + Duration::from_secs(3600);
+		csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+		self.minted.fetch_add(1, Ordering::SeqCst);
+		Ok(protos::ateapi::MintActorCertificateResponse {
+			actor_certificates: vec![csr.signed_by(&self.ca).unwrap().der().to_vec()],
+		})
+	}
+}
+
+/// PROOF OF CONCEPT. An actor may call `https://mcp.internal`, which the gateway intercepts, and
+/// its policy may select a client certificate for that name. The certificate is meant for the
+/// name the actor called. The gateway dials an MCP server of its own instead, so the certificate
+/// must not travel with those calls.
+///
+/// The MCP server here is plain HTTP. A call that still carried the certificate would be refused
+/// before it is dialed, because a client certificate needs TLS to the upstream.
+#[cfg(feature = "crypto-aws-lc")]
+#[tokio::test]
+async fn substrate_egress_keeps_a_selected_client_certificate_from_gateway_mcp_servers() {
+	const EGRESS_BIND: &str = "bind/15037";
+	let alpha = mcp_server_mock("alpha").await;
+	let mut ca_params = rcgen::CertificateParams::default();
+	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	let minted = Arc::new(AtomicUsize::new(0));
+	let handler = ActorCertificatePolicyHandler {
+		policy: EgressPolicy {
+			rules: vec![protos::ateapi::EgressRule {
+				https: Some(protos::ateapi::HttpsRule {
+					hostnames: vec!["mcp.internal".to_owned()],
+					ports: None,
+					effects: None,
+					tls_effects: Some(protos::ateapi::HttpsUpstreamTlsEffects {
+						client_certificate: Some(protos::ateapi::ClientCertificateSource {
+							source: Some(
+								protos::ateapi::client_certificate_source::Source::ActorCertificate(
+									protos::ateapi::ActorClientCertificateSource {
+										key_type: protos::ateapi::ActorCertificateKeyType::EcdsaP384.into(),
+									},
+								),
+							),
+						}),
+					}),
+				}),
+				..Default::default()
+			}],
+			..Default::default()
+		},
+		ca: Arc::new(rcgen::Issuer::new(
+			ca_params,
+			rcgen::KeyPair::generate().unwrap(),
+		)),
+		minted: minted.clone(),
+	};
+	let api = ateapimock::AteApiMock::new(move || handler.clone())
+		.spawn()
+		.await;
+	let config = format!(
+		r#"
+frontendPolicies:
+  connect:
+    mode: tunnel
+  substrateEgressActorResolution:
+    host: {api}
+gateways:
+  egress:
+    port: 15037
+    bindAddress: 127.0.0.1
+  catalog-loopback:
+    port: 15038
+    bindAddress: 127.0.0.1
+mcp:
+  gateways: catalog-loopback
+  endpoints:
+  - path: /solo/mcp
+    targets:
+    - name: alpha
+      mcp:
+        host: http://localhost:{alpha}/mcp
+binds:
+- mode: internal
+  protocol: AUTO
+  listeners:
+  - protocol: HTTPS
+    tls:
+      cert: {certs}/cert.pem
+      key: {certs}/key.pem
+    routes:
+    - name: mcp-internal
+      hostnames:
+      - mcp.internal
+      backends:
+      - backend: mcp:router
+      policies:
+        substrateEgress:
+          host: {api}
+"#,
+		api = api.address,
+		alpha = alpha.address().port(),
+		certs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/mcp-tls/certs"),
+	);
+	let gateway = crate::tests::llm::setup_local_llm_config(&config).await;
+
+	let (mut session, status, body) =
+		ActorMcpSession::initialize_over(&gateway, EGRESS_BIND, "/solo/mcp", "Bearer caller", true)
+			.await;
+
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(session.call_tool("echo").await, "alpha:echo");
+	// The policy did select a certificate for the actor's requests.
+	assert!(minted.load(Ordering::SeqCst) > 0);
 }
