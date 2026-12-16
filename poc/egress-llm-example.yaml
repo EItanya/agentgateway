@@ -1,0 +1,61 @@
+# PROOF OF CONCEPT: what to add to Substrate's egress gateway config
+# (ConfigMap atenet-egress-agentgateway-substrate-config, key config.yaml) so that the
+# egress gateway itself answers http://llm.internal/v1/chat/completions for actors.
+#
+# This file is a fragment, not a config. It holds three additions, one per top-level
+# key of the stock config. Nothing in the stock config is changed or removed.
+#
+# The gateway expands $NAME from its environment when it loads the config, and
+# refuses to load when a name is unset. Give the agentgateway container:
+#
+#   KAGENT_LLM_BASE_URL   base URL of the OpenAI-compatible upstream, with its path
+#                         prefix, for example https://api.openai.com/v1 or
+#                         http://my-model.my-namespace.svc:8080/v1
+#   KAGENT_LLM_API_KEY    the upstream's API key (take it from a Secret)
+
+# 1. Under the existing top-level `gateways:`, next to `egress:`.
+#
+# The `llm:` section must attach to a gateway, or it opens port 4000 on every address.
+# This gateway exists only to hold it. It listens on loopback, and under the stock
+# `frontendPolicies.connect.mode: tunnel` it answers a plain request with 405, so it
+# serves no model. An actor's CONNECT cannot select it either: tunnel re-entry only
+# matches binds on an unspecified address. Any free port will do.
+gateways:
+  llm-loopback:
+    port: 15400
+    bindAddress: 127.0.0.1
+
+# 2. New top-level key. This is the gateway's model catalog.
+#
+# `name` is the model name an actor sends. The upstream receives the same name unless
+# params.model is set. Every actor whose egress policy has a host rule for llm.internal
+# may call every model listed here: the gateway keeps no per-actor model list.
+llm:
+  gateways: llm-loopback
+  models:
+  - name: gpt-5
+    provider: openAI
+    params:
+      baseUrl: "$KAGENT_LLM_BASE_URL"
+      apiKey: "$KAGENT_LLM_API_KEY"
+
+# 3. One more route in the existing internal bind (`binds: - mode: internal`), in the
+# `routes:` list of its `protocol: HTTP` listener, next to the stock route with the
+# dynamic backend. Order does not matter: the hostname selects it.
+#
+# `llm:router` is the name the `llm:` section gives its model router backend.
+# `*egressPolicy` is the anchor the stock config defines on its HTTPS listener. If your
+# copy has no such anchor, repeat the `substrateEgress` block of the stock HTTP route.
+binds:
+- mode: internal
+  protocol: AUTO
+  listeners:
+  - protocol: HTTP
+    routes:
+    - name: llm-internal
+      hostnames:
+      - llm.internal
+      backends:
+      - backend: llm:router
+      policies:
+        substrateEgress: *egressPolicy

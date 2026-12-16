@@ -75,3 +75,22 @@ Exact names rank ahead of single-label wildcards, then `*`; explicit ports rank
 ahead of all ports. Omitted HTTP/HTTPS ports default to 80/443. Passthrough requires
 ports. `replace_headers` resolves credentials only for headers already present
 in the actor's request, replacing any placeholder value.
+
+## Models served by the gateway (proof of concept)
+
+One exception to the dynamic-backend rule: an HTTP route for actor traffic may
+name a model router backend, the `llm:router` backend that the top-level `llm:`
+section creates. The route still needs `substrateEgress`, and the actor's
+policy still has to allow the request's authority, for example an HTTP rule for
+`llm.internal`. The gateway then answers from a provider configured under
+`llm.models` and does not dial the authority. Any other non-dynamic backend on
+an actor route is refused as before. See `poc/egress-llm-example.yaml`.
+
+Per-actor model access is not enforced here. An actor whose policy allows the
+route's authority may call every model in `llm.models`, and the model list
+(`/v1/models`) holds all of them. An actor whose policy does not allow the
+authority gets the usual 403 `actor egress policy denied`.
+
+The gateway removes `Authorization`, `x-api-key`, `api-key` and
+`x-goog-api-key` from the actor's request, and drops a client certificate the
+policy selected, before it applies the provider's own credential.

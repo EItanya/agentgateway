@@ -3789,3 +3789,305 @@ async fn substrate_egress_accepts_valid_actor_connect_before_protocol_detection(
 		);
 	}
 }
+
+/// PROOF OF CONCEPT: serves an actor's egress policy that the test replaces between requests.
+#[derive(Clone)]
+struct ReplaceablePolicyHandler {
+	policy: Arc<StdMutex<EgressPolicy>>,
+}
+
+#[async_trait::async_trait]
+impl ateapimock::Handler for ReplaceablePolicyHandler {
+	async fn get_actor(
+		&mut self,
+		_request: &protos::ateapi::GetActorRequest,
+	) -> Result<Actor, tonic::Status> {
+		Ok(Actor {
+			metadata: Some(ResourceMetadata {
+				uid: "uid-1".to_owned(),
+				..Default::default()
+			}),
+			status: Some(ActorStatus {
+				state: ActorState::Running as i32,
+				worker_assignment: None,
+			}),
+		})
+	}
+
+	async fn get_actor_egress_policy(
+		&mut self,
+		_request: &protos::ateapi::GetActorEgressPolicyRequest,
+	) -> Result<EgressPolicy, tonic::Status> {
+		Ok(self.policy.lock().unwrap().clone())
+	}
+}
+
+/// Sends one request from the actor through a new egress tunnel to `port`.
+async fn actor_tunnel_request(
+	gateway: &TestBind,
+	outer_bind: &str,
+	port: u16,
+	request: ::http::Request<Body>,
+) -> (StatusCode, Value) {
+	let mut io = gateway.serve_tunnel_with_tls_info(
+		strng::new(outer_bind),
+		Some(TLSConnectionInfo {
+			src_identity: Some(TlsInfo {
+				certificate: Some(
+					actor_certificate("spiffe://substrate-actor.local/worker-for-actor/demo/my-actor").into(),
+				),
+				..Default::default()
+			}),
+			..Default::default()
+		}),
+	);
+	io.write_all(
+		format!("CONNECT 127.0.0.2:{port} HTTP/1.1\r\nHost: 127.0.0.2:{port}\r\n\r\n").as_bytes(),
+	)
+	.await
+	.unwrap();
+	let mut response = Vec::new();
+	while !response.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+		let mut buf = [0; 128];
+		let n = io.read(&mut buf).await.unwrap();
+		assert_ne!(n, 0, "CONNECT closed before responding");
+		response.extend_from_slice(&buf[..n]);
+	}
+	assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK\r\n"));
+
+	let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+		.await
+		.unwrap();
+	tokio::spawn(connection);
+	let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+		.await
+		.expect("timed out waiting for the tunneled response")
+		.unwrap();
+	let status = response.status();
+	let body = read_body_raw(Body::new(response.into_body())).await;
+	let body = serde_json::from_slice(&body)
+		.unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+	(status, body)
+}
+
+fn actor_completions_request(model: &str) -> ::http::Request<Body> {
+	::http::Request::builder()
+		.method(Method::POST)
+		.uri("/v1/chat/completions")
+		.header(header::HOST, "llm.internal")
+		// The sandbox holds only a placeholder key.
+		.header(header::AUTHORIZATION, "Bearer sandbox-placeholder")
+		.header("x-api-key", "sandbox-placeholder")
+		.header(header::CONTENT_TYPE, "application/json")
+		.body(Body::from(
+			json!({
+				"model": model,
+				"messages": [{"role": "user", "content": "hello"}]
+			})
+			.to_string(),
+		))
+		.unwrap()
+}
+
+fn actor_get_request(host: &str, path: &str) -> ::http::Request<Body> {
+	::http::Request::builder()
+		.method(Method::GET)
+		.uri(path)
+		.header(header::HOST, host)
+		.header(header::AUTHORIZATION, "Bearer sandbox-placeholder")
+		.body(Body::empty())
+		.unwrap()
+}
+
+/// PROOF OF CONCEPT. The config has the shape of `poc/egress-llm-example.yaml` merged into
+/// Substrate's egress gateway config, without TLS and with test addresses.
+///
+/// The egress policy's host rule for `llm.internal` is the only gate. Nothing here limits which
+/// of the gateway's models an actor may call.
+#[tokio::test]
+async fn substrate_egress_serves_gateway_models_to_actors_allowed_the_model_host() {
+	const EGRESS_BIND: &str = "bind/15031";
+	let provider = body_mock(include_bytes!(
+		"../../../llm/src/tests/response/completions/basic.json"
+	))
+	.await;
+	let provider_port = provider.address().port();
+	let rules = vec![
+		protos::ateapi::EgressRule {
+			http: Some(protos::ateapi::HttpRule {
+				hostnames: vec!["llm.internal".to_owned()],
+				..Default::default()
+			}),
+			..Default::default()
+		},
+		// An ordinary allowed host, served by the dynamic route.
+		protos::ateapi::EgressRule {
+			http: Some(protos::ateapi::HttpRule {
+				hostnames: vec!["localhost".to_owned()],
+				ports: Some(protos::ateapi::Ports {
+					all: None,
+					numbers: vec![i32::from(provider_port)],
+				}),
+				..Default::default()
+			}),
+			..Default::default()
+		},
+	];
+	let policy = Arc::new(StdMutex::new(EgressPolicy {
+		rules: rules.clone(),
+		..Default::default()
+	}));
+	let api = ateapimock::AteApiMock::new({
+		let policy = policy.clone();
+		move || ReplaceablePolicyHandler {
+			policy: policy.clone(),
+		}
+	})
+	.spawn()
+	.await;
+	let config = format!(
+		r#"
+frontendPolicies:
+  connect:
+    mode: tunnel
+  substrateEgressActorResolution:
+    host: {api}
+gateways:
+  egress:
+    port: 15031
+    bindAddress: 127.0.0.1
+  llm-loopback:
+    port: 15032
+    bindAddress: 127.0.0.1
+llm:
+  gateways: llm-loopback
+  models:
+  - name: gpt-5
+    provider: openAI
+    params:
+      baseUrl: http://{provider}/v1
+      apiKey: gateway-provider-key
+  - name: gpt-4o
+    provider: openAI
+    params:
+      baseUrl: http://{provider}/v1
+      apiKey: gateway-provider-key
+binds:
+- mode: internal
+  protocol: AUTO
+  listeners:
+  - protocol: HTTP
+    routes:
+    - backends:
+      - dynamic: {{}}
+      policies:
+        substrateEgress: &egressPolicy
+          host: {api}
+    - name: llm-internal
+      hostnames:
+      - llm.internal
+      backends:
+      - backend: llm:router
+      policies:
+        substrateEgress: *egressPolicy
+"#,
+		api = api.address,
+		// A provider named by host, as a real one is: the upstream Host is then rewritten to it.
+		provider = format_args!("localhost:{provider_port}"),
+	);
+	let gateway = crate::tests::llm::setup_local_llm_config(&config).await;
+	let upstream_requests = || async { provider.received_requests().await.unwrap() };
+
+	// A configured model is answered by the provider configured on the gateway, with the gateway's
+	// own key and none of the actor's placeholders.
+	let (status, body) = actor_tunnel_request(
+		&gateway,
+		EGRESS_BIND,
+		80,
+		actor_completions_request("gpt-5"),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body["object"], "chat.completion", "{body}");
+	let requests = upstream_requests().await;
+	assert_eq!(requests.len(), 1);
+	assert_eq!(requests[0].url.path(), "/v1/chat/completions");
+	assert_eq!(
+		requests[0].headers[header::AUTHORIZATION],
+		"Bearer gateway-provider-key"
+	);
+	assert!(!requests[0].headers.contains_key("x-api-key"));
+	assert_eq!(requests[0].headers[header::HOST], "localhost");
+	let upstream_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+	assert_eq!(upstream_body["model"], "gpt-5");
+
+	// The same actor may call the gateway's other model too: there is no per-actor model list.
+	let (status, body) = actor_tunnel_request(
+		&gateway,
+		EGRESS_BIND,
+		80,
+		actor_completions_request("gpt-4o"),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body["object"], "chat.completion", "{body}");
+	let requests = upstream_requests().await;
+	assert_eq!(requests.len(), 2);
+	assert_eq!(
+		requests[1].headers[header::AUTHORIZATION],
+		"Bearer gateway-provider-key"
+	);
+	assert!(!requests[1].headers.contains_key("x-api-key"));
+	let upstream_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+	assert_eq!(upstream_body["model"], "gpt-4o");
+
+	// The model list holds every model the gateway serves, and is answered without the provider.
+	let (status, body) = actor_tunnel_request(
+		&gateway,
+		EGRESS_BIND,
+		80,
+		actor_get_request("llm.internal", "/v1/models"),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let mut listed = body["data"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|model| model["id"].as_str().unwrap())
+		.collect::<Vec<_>>();
+	listed.sort_unstable();
+	assert_eq!(listed, ["gpt-4o", "gpt-5"]);
+	assert_eq!(upstream_requests().await.len(), 2);
+
+	// Other hosts carry on: the dynamic route still dials the authorized name.
+	let (status, body) = actor_tunnel_request(
+		&gateway,
+		EGRESS_BIND,
+		provider_port,
+		actor_get_request("localhost", "/other-host"),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let requests = upstream_requests().await;
+	assert_eq!(requests.len(), 3);
+	assert_eq!(requests[2].url.path(), "/other-host");
+	// The dynamic route forwards what the actor sent, as before.
+	assert_eq!(
+		requests[2].headers[header::AUTHORIZATION],
+		"Bearer sandbox-placeholder"
+	);
+
+	// An actor whose policy has no rule for `llm.internal` is denied by the egress policy itself,
+	// for the model call and for the model list.
+	policy.lock().unwrap().rules = rules[1..].to_vec();
+	for request in [
+		actor_completions_request("gpt-5"),
+		actor_get_request("llm.internal", "/v1/models"),
+	] {
+		let (status, body) = actor_tunnel_request(&gateway, EGRESS_BIND, 80, request).await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+		assert_eq!(body, "actor egress policy denied");
+	}
+	assert_eq!(upstream_requests().await.len(), 3);
+}
