@@ -2683,9 +2683,6 @@ async fn make_backend_call(
 	let resolved_backend;
 	let mut model_route_type = None;
 	let backend = if let Backend::LLMRouter(_, router) = backend {
-		// An actor reaches this route only if its egress policy allows the route's authority. No
-		// per-actor model list applies: the router serves it any model in the catalog.
-		let actor_model_call = prepare_actor_model_call(&mut req);
 		if let Some(path_match) = router.trace_path(&req) {
 			log.add(|log| log.path_match = Some(path_match));
 		}
@@ -2709,12 +2706,6 @@ async fn make_backend_call(
 		};
 		model_route_type = Some(resolved.route_type);
 		let selected_backend = resolve_backend(resolved.backend, inputs.as_ref())?;
-		if actor_model_call && !matches!(selected_backend.backend.backend, Backend::AI(_, _)) {
-			// Only a provider configured on this gateway may answer in place of the authorized name.
-			return Err(ProxyError::SubstrateEgressDenied(
-				"actor model call resolved to a backend that is not an LLM provider".to_owned(),
-			));
-		}
 		let concrete_policies = get_backend_policies(
 			inputs.as_ref(),
 			&selected_backend.backend,
@@ -2735,12 +2726,6 @@ async fn make_backend_call(
 		.get::<WaypointService>()
 		.map(|_| HboneSourceRole::Waypoint)
 		.or(Some(HboneSourceRole::Gateway));
-
-	if matches!(backend, Backend::MCP(_, _)) {
-		// An actor reaches this route only if its egress policy allows the route's authority. No
-		// per-actor server list applies.
-		prepare_actor_mcp_call(&mut req);
-	}
 
 	// The MCP backend aggregates multiple backends into a single backend.
 	// In some cases, we want to treat this as a normal backend, so we swap it out.
@@ -3516,59 +3501,6 @@ async fn make_backend_call(
 	let response_body_limit = crate::http::response_buffer_limit(&resp);
 	let resp = resp.map(|b| dtrace::TracingBody::maybe_wrap("response", b, response_body_limit));
 	Ok(resp)
-}
-
-/// Headers an LLM client sends its API key in. An actor holds only a placeholder.
-static LLM_CLIENT_CREDENTIAL_HEADERS: [HeaderName; 4] = [
-	header::AUTHORIZATION,
-	HeaderName::from_static("x-api-key"),
-	HeaderName::from_static("api-key"),
-	HeaderName::from_static("x-goog-api-key"),
-];
-
-/// Prepares a Substrate actor's request for a model this gateway serves itself. Returns whether
-/// the request is from an actor.
-///
-/// The Substrate egress policy authorized the request's authority and recorded a dial override to
-/// that name. A model router does not dial the authority: it picks a provider configured on this
-/// gateway. Drop the override so backend selection accepts the provider backend. Also drop what
-/// the actor's request and policy would present upstream, so the provider only ever sees this
-/// gateway's own credential.
-fn prepare_actor_model_call(req: &mut Request) -> bool {
-	if req.extensions().get::<ActorIdentity>().is_none() {
-		return false;
-	}
-	req.extensions_mut().remove::<DynamicBackendOverride>();
-	req
-		.extensions_mut()
-		.remove::<http::backendtls::ClientCertificate>();
-	for name in &LLM_CLIENT_CREDENTIAL_HEADERS {
-		req.headers_mut().remove(name);
-	}
-	true
-}
-
-/// Prepares a Substrate actor's request for an MCP backend this gateway serves itself. Returns
-/// whether the request is from an actor.
-///
-/// As for a model call, the egress policy recorded a dial override to the authorized authority,
-/// and the MCP backend does not dial it: it dials its own targets. The MCP upstream client copies
-/// the incoming request's extensions onto each call to a target, so the override would fail those
-/// calls and a client certificate the policy selected would be presented to the target. Drop both
-/// here, before the backend or its well-known passthrough sees the request.
-///
-/// Unlike a model call, the caller's `Authorization` header is kept: an MCP server may
-/// authenticate the caller itself, and a target's `backendAuth` replaces the header where the
-/// gateway holds the credential.
-fn prepare_actor_mcp_call(req: &mut Request) -> bool {
-	if req.extensions().get::<ActorIdentity>().is_none() {
-		return false;
-	}
-	req.extensions_mut().remove::<DynamicBackendOverride>();
-	req
-		.extensions_mut()
-		.remove::<http::backendtls::ClientCertificate>();
-	true
 }
 
 /// Resolves a Substrate actor assignment into an in-process dynamic backend result.
@@ -5097,75 +5029,6 @@ fn normalize_hostname(hostname: &str) -> Option<Strng> {
 		Some(strng::new(hostname.to_ascii_lowercase()))
 	} else {
 		Some(strng::new(hostname))
-	}
-}
-
-#[cfg(test)]
-mod actor_mcp_call_tests {
-	use super::*;
-
-	/// A request as the Substrate egress policy leaves it: a dial override to the authorized name
-	/// and the client certificate the matching rule selected.
-	fn request_after_egress_policy(actor: bool) -> Request {
-		let key = rcgen::KeyPair::generate().unwrap();
-		let certificate = rcgen::CertificateParams::default()
-			.self_signed(&key)
-			.unwrap();
-		let certificate = http::backendtls::ClientCertificate::from_pem(
-			certificate.pem().as_bytes(),
-			key.serialize_pem().as_bytes(),
-		)
-		.unwrap();
-		let mut req = ::http::Request::builder()
-			.method(::http::Method::POST)
-			.uri("http://mcp.internal/tools/mcp")
-			.header(header::AUTHORIZATION, "Bearer caller-token")
-			.body(http::Body::empty())
-			.unwrap();
-		req
-			.extensions_mut()
-			.insert(DynamicBackendOverride(Target::from(("mcp.internal", 80))));
-		req.extensions_mut().insert(certificate);
-		if actor {
-			req.extensions_mut().insert(ActorIdentity {
-				atespace: "demo".to_owned(),
-				actor_name: "my-actor".to_owned(),
-				actor_uid: None,
-			});
-		}
-		req
-	}
-
-	#[test]
-	fn actor_mcp_call_drops_the_dial_override_and_client_certificate() {
-		let mut req = request_after_egress_policy(true);
-
-		assert!(prepare_actor_mcp_call(&mut req));
-
-		// The MCP upstream client copies what is left onto each call to a target.
-		assert!(req.extensions().get::<DynamicBackendOverride>().is_none());
-		assert!(
-			req
-				.extensions()
-				.get::<http::backendtls::ClientCertificate>()
-				.is_none()
-		);
-		assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer caller-token");
-	}
-
-	#[test]
-	fn mcp_call_from_another_source_is_left_alone() {
-		let mut req = request_after_egress_policy(false);
-
-		assert!(!prepare_actor_mcp_call(&mut req));
-
-		assert!(req.extensions().get::<DynamicBackendOverride>().is_some());
-		assert!(
-			req
-				.extensions()
-				.get::<http::backendtls::ClientCertificate>()
-				.is_some()
-		);
 	}
 }
 

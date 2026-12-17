@@ -268,17 +268,5 @@ route_groups:
               pathPrefix: /.well-known/oauth-authorization-server/sales/mcp
         name: /sales/mcp
         namespace: internal
-      - inlinePolicies:
-          - directResponse:
-              body: eyJlcnJvciI6eyJjb2RlIjoibWNwX3NlcnZlcl9ub3RfZm91bmQiLCJtZXNzYWdlIjoibm8gTUNQIHNlcnZlciBpcyBzZXJ2ZWQgYXQgdGhpcyBwYXRoIn19
-              headers:
-                content-type: "'application/json'"
-              status: 404
-        key: "mcp:router:not-found"
-        matches:
-          - path:
-              pathPrefix: /
-        name: "mcp:router:not-found"
-        namespace: internal
 workloads: []
 services: []

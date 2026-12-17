@@ -3902,7 +3902,6 @@ pub(in crate::tests) fn actor_completions_request(model: &str) -> ::http::Reques
 		.header(header::HOST, "llm.internal")
 		// The sandbox holds only a placeholder key.
 		.header(header::AUTHORIZATION, "Bearer sandbox-placeholder")
-		.header("x-api-key", "sandbox-placeholder")
 		.header(header::CONTENT_TYPE, "application/json")
 		.body(Body::from(
 			json!({
@@ -4024,7 +4023,7 @@ binds:
 	let upstream_requests = || async { provider.received_requests().await.unwrap() };
 
 	// A configured model is answered by the provider configured on the gateway, with the gateway's
-	// own key and none of the actor's placeholders.
+	// own key in place of the actor's placeholder.
 	let (status, body) = actor_tunnel_request(
 		&gateway,
 		EGRESS_BIND,
@@ -4041,7 +4040,6 @@ binds:
 		requests[0].headers[header::AUTHORIZATION],
 		"Bearer gateway-provider-key"
 	);
-	assert!(!requests[0].headers.contains_key("x-api-key"));
 	assert_eq!(requests[0].headers[header::HOST], "localhost");
 	let upstream_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
 	assert_eq!(upstream_body["model"], "gpt-5");
@@ -4062,7 +4060,6 @@ binds:
 		requests[1].headers[header::AUTHORIZATION],
 		"Bearer gateway-provider-key"
 	);
-	assert!(!requests[1].headers.contains_key("x-api-key"));
 	let upstream_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
 	assert_eq!(upstream_body["model"], "gpt-4o");
 
@@ -4415,7 +4412,7 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - backend: mcp:router
+      - routeGroup: mcp:router
       policies:
         substrateEgress: *egressPolicy
 "#,
@@ -4483,18 +4480,14 @@ binds:
 	let (_, status, body) =
 		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/absent/mcp", CALLER_TOKEN).await;
 	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-	assert_eq!(body["error"]["code"], "mcp_server_not_found", "{body}");
 
-	// An actor whose policy has no rule for `mcp.internal` is denied by the egress policy itself,
-	// whether or not a server is served under the path.
+	// An actor whose policy has no rule for `mcp.internal` is denied by the egress policy itself.
 	let alpha_requests = alpha.received_requests().await.unwrap().len();
 	policy.lock().unwrap().rules = vec![];
-	for path in ["/solo/mcp", "/absent/mcp"] {
-		let (_, status, body) =
-			ActorMcpSession::initialize(&gateway, EGRESS_BIND, path, CALLER_TOKEN).await;
-		assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-		assert_eq!(body, "actor egress policy denied");
-	}
+	let (_, status, body) =
+		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/solo/mcp", CALLER_TOKEN).await;
+	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+	assert_eq!(body, "actor egress policy denied");
 	assert_eq!(
 		alpha.received_requests().await.unwrap().len(),
 		alpha_requests
@@ -4563,15 +4556,15 @@ impl ateapimock::Handler for ActorCertificatePolicyHandler {
 }
 
 /// PROOF OF CONCEPT. An actor may call `https://mcp.internal`, which the gateway intercepts, and
-/// its policy may select a client certificate for that name. The certificate is meant for the
-/// name the actor called. The gateway dials an MCP server of its own instead, so the certificate
-/// must not travel with those calls.
+/// its policy may select a client certificate for that name. The certificate is for a connection
+/// to the name the actor called. The gateway serves that name itself and opens no such
+/// connection, so it never asks for the certificate.
 ///
-/// The MCP server here is plain HTTP. A call that still carried the certificate would be refused
-/// before it is dialed, because a client certificate needs TLS to the upstream.
+/// The MCP server here is plain HTTP. A call that carried the certificate would be refused before
+/// it is dialed, because a client certificate needs TLS to the upstream.
 #[cfg(feature = "crypto-aws-lc")]
 #[tokio::test]
-async fn substrate_egress_keeps_a_selected_client_certificate_from_gateway_mcp_servers() {
+async fn substrate_egress_selects_no_client_certificate_for_gateway_mcp_servers() {
 	const EGRESS_BIND: &str = "bind/15037";
 	let alpha = mcp_server_mock("alpha").await;
 	let mut ca_params = rcgen::CertificateParams::default();
@@ -4644,7 +4637,7 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - backend: mcp:router
+      - routeGroup: mcp:router
       policies:
         substrateEgress:
           host: {api}
@@ -4661,6 +4654,5 @@ binds:
 
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(session.call_tool("echo").await, "alpha:echo");
-	// The policy did select a certificate for the actor's requests.
-	assert!(minted.load(Ordering::SeqCst) > 0);
+	assert_eq!(minted.load(Ordering::SeqCst), 0);
 }

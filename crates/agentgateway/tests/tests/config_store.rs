@@ -430,9 +430,7 @@ impl FrontDoor {
 			let got = self.tool_names(path).await?;
 			let reached = match (&got, expected) {
 				(Ok(names), Some(expected)) => names == expected,
-				(Err((status, body)), None) => {
-					*status == StatusCode::NOT_FOUND && body["error"]["code"] == "mcp_server_not_found"
-				},
+				(Err((status, _)), None) => *status == StatusCode::NOT_FOUND,
 				_ => false,
 			};
 			if reached {
@@ -601,7 +599,7 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - backend: mcp:router
+      - routeGroup: mcp:router
       policies:
         substrateEgress: *egressPolicy
 "#,
@@ -696,7 +694,7 @@ routes:
   hostnames:
   - mcp.internal
   backends:
-  - backend: mcp:router
+  - routeGroup: mcp:router
 "#,
 	)
 }
@@ -734,11 +732,10 @@ async fn hybrid_catalog_entries_are_served_through_the_routers() -> anyhow::Resu
 
 	// With nothing stored, both routers answer and hold nothing.
 	front.wait_for_models(&[]).await?;
-	let Err((status, body)) = front.tool_names("/solo/mcp").await? else {
+	let Err((status, _)) = front.tool_names("/solo/mcp").await? else {
 		anyhow::bail!("no server is stored yet");
 	};
 	assert_eq!(status, StatusCode::NOT_FOUND);
-	assert_eq!(body["error"]["code"], "mcp_server_not_found", "{body}");
 	let mut egress = EgressGateway::new(&database_url).await?;
 	let (_, status, body) = egress.mcp("/solo/mcp").await;
 	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -916,19 +913,19 @@ async fn hybrid_catalog_entries_are_served_through_the_routers() -> anyhow::Resu
 	assert_eq!(requests[0].url.path(), "/v1/messages");
 	assert_eq!(requests[0].headers["x-api-key"], "gateway-anthropic-key");
 
-	// Deleting an entry's targets removes the entry, though its settings stay stored.
+	// An entry is its targets and its settings. Deleting all of them removes the entry.
 	delete_resource(&gateway, "mcp.target", "/merged/mcp:alpha").await?;
 	front
 		.wait_for_tools("/merged/mcp", Some(&["beta_echo"]))
 		.await?;
 	delete_resource(&gateway, "mcp.target", "/merged/mcp:beta").await?;
+	delete_resource(&gateway, "mcp.settings", "/merged/mcp").await?;
 	front.wait_for_tools("/merged/mcp", None).await?;
 	delete_resource(&gateway, "llm.model", "gpt-catalog").await?;
 	front.wait_for_models(&["claude-catalog"]).await?;
 	egress.reload().await?;
 	let (_, status, body) = egress.mcp("/merged/mcp").await;
 	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-	assert_eq!(body["error"]["code"], "mcp_server_not_found", "{body}");
 	let (_, status, body) = egress.mcp("/solo/mcp").await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	let (status, body) = egress.get("llm.internal", "/v1/models/gpt-catalog").await;

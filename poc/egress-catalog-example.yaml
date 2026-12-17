@@ -57,8 +57,8 @@ mcp:
 # dynamic backend. Order does not matter: the hostname selects the route.
 #
 # `llm:router` is the model router backend of the `llm:` section. `mcp:router` is the
-# route group of the `mcp:` section: it sends a request to the MCP server whose path the
-# request path starts with, and answers 404 when there is none.
+# route group the `mcp:` section publishes its routes as: a request goes to the MCP server
+# whose path the request path starts with, and gets 404 when there is none.
 # `*egressPolicy` is the anchor the stock config defines on its HTTPS listener. If your
 # copy has no such anchor, repeat the `substrateEgress` block of the stock HTTP route.
 binds:
@@ -78,7 +78,7 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - backend: mcp:router
+      - routeGroup: mcp:router
       policies:
         substrateEgress: *egressPolicy
 

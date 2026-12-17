@@ -3180,10 +3180,10 @@ fn route_group_keys(normalized: &NormalizedLocalConfig, group: &str) -> Vec<Stri
 		.unwrap_or_else(|| panic!("no route group {group}"))
 }
 
-/// PROOF OF CONCEPT: `mcp:router` holds the servers of the `mcp:` section that have targets, and
-/// `backend: mcp:router` delegates a route to it.
+/// PROOF OF CONCEPT: the `mcp:router` route group holds the routes of the `mcp:` section, and
+/// `routeGroup: mcp:router` delegates a route to it.
 #[tokio::test]
-async fn mcp_router_route_group_holds_the_servers_that_have_targets() {
+async fn mcp_section_routes_are_published_as_a_route_group() {
 	let normalized = normalize_test_yaml(
 		r#"
 gateways:
@@ -3208,15 +3208,15 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - backend: mcp:router
+      - routeGroup: mcp:router
 "#,
 	)
 	.await
-	.expect("config with an mcp:router route should load");
+	.expect("config with a route that delegates to mcp:router should load");
 
 	assert_eq!(
 		route_group_keys(&normalized, "mcp:router"),
-		["mcp:/time/mcp", "mcp:router:not-found"]
+		["mcp:/time/mcp", "mcp:/settings-only/mcp"]
 	);
 	let route = normalized
 		.listener_routes
@@ -3277,10 +3277,7 @@ mcp:
 			.collect::<Vec<_>>(),
 		["127.0.0.1:15400"]
 	);
-	assert_eq!(
-		route_group_keys(&normalized, "mcp:router"),
-		["mcp:router:not-found"]
-	);
+	assert_eq!(route_group_keys(&normalized, "mcp:router"), ["mcp:default"]);
 	assert!(normalized.backends.iter().any(
 		|backend| matches!(&backend.backend, Backend::LLMRouter(name, _) if name.name.as_str() == "llm:router")
 	));
