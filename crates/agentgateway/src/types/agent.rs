@@ -1478,8 +1478,6 @@ pub enum Backend {
 	AI(ResourceName, crate::llm::AIBackend),
 	#[serde(rename = "llmRouter", serialize_with = "serialize_backend_tuple")]
 	LLMRouter(ResourceName, Arc<crate::llm::model_router::ModelRouter>),
-	#[serde(rename = "mcpRouter", serialize_with = "serialize_backend_tuple")]
-	MCPRouter(ResourceName, Arc<crate::mcp::EndpointRouter>),
 	#[serde(rename = "aws", serialize_with = "serialize_backend_tuple")]
 	Aws(ResourceName, crate::aws::AwsBackendConfig),
 	/// The second field, when set, is a CEL expression evaluated against the
@@ -2037,7 +2035,6 @@ impl Backend {
 			| Backend::MCP(name, _)
 			| Backend::AI(name, _)
 			| Backend::LLMRouter(name, _)
-			| Backend::MCPRouter(name, _)
 			| Backend::Aws(name, _)
 			| Backend::Dynamic(name, _)
 			| Backend::Internal(name, _) => BackendTarget::Backend {
@@ -2061,7 +2058,6 @@ impl Backend {
 			| Backend::MCP(name, _)
 			| Backend::AI(name, _)
 			| Backend::LLMRouter(name, _)
-			| Backend::MCPRouter(name, _)
 			| Backend::Aws(name, _)
 			| Backend::Dynamic(name, _)
 			| Backend::Internal(name, _) => BackendTargetRef::Backend {
@@ -2081,7 +2077,6 @@ impl Backend {
 			| Backend::MCP(name, _)
 			| Backend::AI(name, _)
 			| Backend::LLMRouter(name, _)
-			| Backend::MCPRouter(name, _)
 			| Backend::Aws(name, _)
 			| Backend::Dynamic(name, _)
 			| Backend::Internal(name, _) => {
@@ -2099,7 +2094,7 @@ impl Backend {
 		match self {
 			Backend::Service(_, _) => cel::BackendType::Service,
 			Backend::Opaque(_, _) => cel::BackendType::Static,
-			Backend::MCP(_, _) | Backend::MCPRouter(_, _) => cel::BackendType::MCP,
+			Backend::MCP(_, _) => cel::BackendType::MCP,
 			Backend::AI(_, _) | Backend::LLMRouter(_, _) => cel::BackendType::AI,
 			Backend::Aws(_, _) => cel::BackendType::Unknown,
 			Backend::Dynamic(_, _) => cel::BackendType::Dynamic,
@@ -2110,7 +2105,7 @@ impl Backend {
 
 	pub fn backend_protocol(&self) -> Option<cel::BackendProtocol> {
 		match self {
-			Backend::MCP(_, _) | Backend::MCPRouter(_, _) => Some(cel::BackendProtocol::mcp),
+			Backend::MCP(_, _) => Some(cel::BackendProtocol::mcp),
 			Backend::AI(_, _) | Backend::LLMRouter(_, _) => Some(cel::BackendProtocol::llm),
 			_ => None,
 		}

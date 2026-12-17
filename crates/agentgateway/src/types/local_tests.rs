@@ -3171,160 +3171,81 @@ frontendPolicies:
 		.unwrap();
 }
 
-fn has_mcp_router(normalized: &NormalizedLocalConfig) -> bool {
-	normalized.backends.iter().any(
-		|backend| matches!(&backend.backend, Backend::MCPRouter(name, _) if name.name.as_str() == "mcp:router"),
-	)
-}
-
-/// PROOF OF CONCEPT: the `mcp:` section defines the backend `mcp:router`, as the `llm:` section
-/// defines `llm:router`, and a route on another listener names it.
+/// PROOF OF CONCEPT: the `llm` and `mcp` sections attach to a named listener of a bind, as they
+/// attach to a gateway.
 #[tokio::test]
-async fn mcp_section_defines_the_mcp_router_backend() {
+async fn sections_attach_to_a_named_listener_of_a_bind() {
 	let normalized = normalize_test_yaml(
 		r#"
-gateways:
-  catalog-loopback:
-    port: 15400
-    bindAddress: 127.0.0.1
+llm:
+  gateways: llm-internal
+  models:
+  - name: gpt-5
+    provider: openAI
 mcp:
-  gateways: catalog-loopback
+  gateways: mcp-internal
   endpoints:
   - path: /time/mcp
     targets:
     - name: time
       stdio:
         cmd: uvx
-  - path: /settings-only/mcp
-    prefixMode: always
+binds:
+- mode: internal
+  protocol: AUTO
+  listeners:
+  - protocol: HTTP
+    routes:
+    - name: other
+      backends:
+      - dynamic: {}
+  - name: llm-internal
+    hostname: llm.internal
+    protocol: HTTP
+    routes: []
+  - name: mcp-internal
+    hostname: mcp.internal
+    protocol: HTTP
+    routes: []
+"#,
+	)
+	.await
+	.expect("sections attached to bind listeners should load");
+
+	// The sections open no port of their own.
+	assert_eq!(normalized.binds.len(), 1);
+	let route_names = |listener_name: &str| {
+		normalized
+			.listener_routes
+			.iter()
+			.filter(|(listener, _)| listener.as_str().ends_with(&format!("/{listener_name}")))
+			.flat_map(|(_, routes)| routes)
+			.map(|route| route.key.to_string())
+			.collect::<Vec<_>>()
+	};
+	let mcp_routes = route_names("mcp-internal");
+	assert_eq!(mcp_routes.len(), 1, "{mcp_routes:?}");
+	assert!(mcp_routes[0].ends_with("/mcp:/time/mcp"), "{mcp_routes:?}");
+	assert!(!route_names("llm-internal").is_empty());
+	// The unnamed listener keeps only its own route.
+	assert_eq!(route_names("listener0").len(), 1);
+}
+
+#[tokio::test]
+async fn a_bind_listener_cannot_share_its_name_with_a_gateway() {
+	let err = normalize_test_yaml(
+		r#"
+gateways:
+  shared:
+    port: 15400
 binds:
 - port: 8080
   listeners:
-  - routes:
-    - name: mcp-internal
-      hostnames:
-      - mcp.internal
-      backends:
-      - backend: mcp:router
+  - name: shared
+    routes: []
 "#,
 	)
 	.await
-	.expect("config with a route to mcp:router should load");
-
-	assert!(has_mcp_router(&normalized));
-	let route = normalized
-		.listener_routes
-		.iter()
-		.flat_map(|(_, routes)| routes)
-		.find(|route| route.name.name.as_str() == "mcp-internal")
-		.expect("the route to the router");
-	assert!(matches!(
-		&route.backends[0].target,
-		RouteBackendTarget::Backend(name) if name.as_str() == "/mcp:router"
-	));
-	// The section's own routes are unchanged: every endpoint is still served on its gateway.
-	let attached = normalized
-		.listener_routes
-		.iter()
-		.find(|(listener, _)| listener.as_str() == "gateway/catalog-loopback")
-		.map(|(_, routes)| {
-			routes
-				.iter()
-				.map(|route| route.key.as_str())
-				.collect::<Vec<_>>()
-		})
-		.expect("catalog-loopback listener routes");
-	assert_eq!(
-		attached,
-		[
-			"gateway/catalog-loopback/mcp:/time/mcp",
-			"gateway/catalog-loopback/mcp:/settings-only/mcp"
-		]
-	);
-}
-
-/// PROOF OF CONCEPT: `backendOnly` sections define their router backends and serve on no listener,
-/// not their default ports and not the `default` gateway. Substrate's egress gateway config holds
-/// them empty; the models and servers come from the config store.
-#[tokio::test]
-async fn backend_only_llm_and_mcp_sections_open_no_listener() {
-	let normalized = normalize_test_yaml(
-		r#"
-gateways:
-  default:
-    port: 8080
-llm:
-  backendOnly: true
-mcp:
-  backendOnly: true
-  endpoints:
-  - path: /time/mcp
-    targets:
-    - name: time
-      stdio:
-        cmd: uvx
-routes:
-- name: llm-internal
-  hostnames:
-  - llm.internal
-  backends:
-  - backend: llm:router
-- name: mcp-internal
-  hostnames:
-  - mcp.internal
-  backends:
-  - backend: mcp:router
-"#,
-	)
-	.await
-	.expect("backendOnly sections should load");
-
-	assert_eq!(
-		normalized
-			.binds
-			.iter()
-			.map(|bind| bind.address.port())
-			.collect::<Vec<_>>(),
-		[8080]
-	);
-	// Only the two routes that name the routers are served; neither section attached its own.
-	let served = normalized
-		.listener_routes
-		.iter()
-		.flat_map(|(_, routes)| routes)
-		.map(|route| route.name.name.as_str())
-		.collect::<Vec<_>>();
-	assert_eq!(served, ["llm-internal", "mcp-internal"]);
-	assert!(has_mcp_router(&normalized));
-	assert!(normalized.backends.iter().any(
-		|backend| matches!(&backend.backend, Backend::LLMRouter(name, _) if name.name.as_str() == "llm:router")
-	));
-}
-
-#[tokio::test]
-async fn backend_only_cannot_be_combined_with_a_listener() {
-	for (section, listener) in [
-		("llm", "gateways: default"),
-		("llm", "port: 4001"),
-		("mcp", "gateways: default"),
-		("mcp", "port: 3001"),
-	] {
-		let err = normalize_test_yaml(&format!(
-			r#"
-gateways:
-  default:
-    port: 8080
-{section}:
-  backendOnly: true
-  {listener}
-"#
-		))
-		.await
-		.expect_err("backendOnly with a listener should be rejected");
-
-		assert!(
-			err.to_string().contains(&format!("{section}.backendOnly")),
-			"{section} with {listener}: {err}"
-		);
-	}
+	.expect_err("a listener named like a gateway should be rejected");
+	assert!(err.to_string().contains("listener name shared"), "{err}");
 }

@@ -28,9 +28,8 @@ config:
     mode: hybrid
 
 # 2. Two new top-level keys, both empty: the models and the MCP servers come from the
-# store. `backendOnly` keeps the sections off every listener: without it they open ports
-# 4000 and 3000 on every address, or attach to a gateway. They only define the backends
-# `llm:router` and `mcp:router`, which the routes of step 3 name.
+# store. Each attaches to a listener of step 3, named by `gateways`, as it would attach
+# to a gateway. Without `gateways` the sections open ports 4000 and 3000 on every address.
 #
 # A stored `llm.model` joins `llm.models`. A stored `mcp.target` with an `endpoint` joins
 # the MCP server served under that path. Entries written here, as `llm.models` and
@@ -40,39 +39,55 @@ config:
 # and every actor with a rule for mcp.internal may call every MCP server: the gateway
 # keeps no per-actor list.
 llm:
-  backendOnly: true
+  gateways: llm-internal
 mcp:
-  backendOnly: true
+  gateways: mcp-internal
 
-# 3. Two more routes in the existing internal bind (`binds: - mode: internal`), in the
-# `routes:` list of its `protocol: HTTP` listener, next to the stock route with the
-# dynamic backend. Order does not matter: the hostname selects the route.
+# 3. Two more listeners in the existing internal bind (`binds: - mode: internal`), next
+# to its `protocol: HTTP` listener, and one policy for each. A request is served by the
+# listener whose hostname is its Host; the stock listener has no hostname and keeps every
+# other request. The listeners have no routes of their own: the sections of step 2 bring
+# theirs. A path no model route or MCP server is served under gets 404.
 #
-# `llm:router` is the model router backend of the `llm:` section, and `mcp:router` is the
-# endpoint router backend of the `mcp:` section: a request goes to the MCP server whose
-# path the request path starts with, and gets 404 when there is none.
-# `*egressPolicy` is the anchor the stock config defines on its HTTPS listener. If your
-# copy has no such anchor, repeat the `substrateEgress` block of the stock HTTP route.
+# The policies put the egress policy on every route of the two listeners, so that only an
+# actor allowed the name is served. `*egressPolicy` is the anchor the stock config
+# defines on its HTTPS listener. If your copy has no such anchor, repeat the
+# `substrateEgress` block of the stock HTTP route.
 binds:
 - mode: internal
   protocol: AUTO
   listeners:
-  - protocol: HTTP
-    routes:
-    - name: llm-internal
-      hostnames:
-      - llm.internal
-      backends:
-      - backend: llm:router
-      policies:
-        substrateEgress: *egressPolicy
-    - name: mcp-internal
-      hostnames:
-      - mcp.internal
-      backends:
-      - backend: mcp:router
-      policies:
-        substrateEgress: *egressPolicy
+  - name: llm-internal
+    hostname: llm.internal
+    protocol: HTTP
+    routes: []
+  - name: mcp-internal
+    hostname: mcp.internal
+    protocol: HTTP
+    routes: []
+policies:
+- name:
+    name: llm-internal-egress
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: default
+      gatewayNamespace: default
+      listenerName: llm-internal
+  phase: route
+  policy:
+    substrateEgress: *egressPolicy
+- name:
+    name: mcp-internal-egress
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: default
+      gatewayNamespace: default
+      listenerName: mcp-internal
+  phase: route
+  policy:
+    substrateEgress: *egressPolicy
 
 # 4. Under the existing top-level `gateways:`, next to `egress:`, and one new top-level
 # key. The `ui:` section serves the gateway's REST API, /api/config among it, on the

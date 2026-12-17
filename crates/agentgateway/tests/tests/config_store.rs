@@ -571,9 +571,9 @@ gateways:
     port: 15035
     bindAddress: 127.0.0.1
 llm:
-  backendOnly: true
+  gateways: llm-internal
 mcp:
-  backendOnly: true
+  gateways: mcp-internal
 binds:
 - mode: internal
   protocol: AUTO
@@ -585,20 +585,37 @@ binds:
       policies:
         substrateEgress: &egressPolicy
           host: {api}
-    - name: llm-internal
-      hostnames:
-      - llm.internal
-      backends:
-      - backend: llm:router
-      policies:
-        substrateEgress: *egressPolicy
-    - name: mcp-internal
-      hostnames:
-      - mcp.internal
-      backends:
-      - backend: mcp:router
-      policies:
-        substrateEgress: *egressPolicy
+  - name: llm-internal
+    hostname: llm.internal
+    protocol: HTTP
+    routes: []
+  - name: mcp-internal
+    hostname: mcp.internal
+    protocol: HTTP
+    routes: []
+policies:
+- name:
+    name: llm-egress
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: default
+      gatewayNamespace: default
+      listenerName: llm-internal
+  phase: route
+  policy:
+    substrateEgress: *egressPolicy
+- name:
+    name: mcp-egress
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: default
+      gatewayNamespace: default
+      listenerName: mcp-internal
+  phase: route
+  policy:
+    substrateEgress: *egressPolicy
 "#,
 			api = api.address,
 		);
@@ -670,25 +687,18 @@ config:
 gateways:
   default:
     port: $PORT
+    listeners:
+    - name: ui
+    - name: llm
+      hostname: llm.internal
+    - name: mcp
+      hostname: mcp.internal
 ui:
-  gateways: default
+  gateways: default/ui
 llm:
-  backendOnly: true
+  gateways: default/llm
 mcp:
-  backendOnly: true
-routes:
-- name: llm-internal
-  gateways: default
-  hostnames:
-  - llm.internal
-  backends:
-  - backend: llm:router
-- name: mcp-internal
-  gateways: default
-  hostnames:
-  - mcp.internal
-  backends:
-  - backend: mcp:router
+  gateways: default/mcp
 "#,
 	)
 }

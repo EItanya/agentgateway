@@ -5945,7 +5945,6 @@
 |`llm.discovery`|enum|discovery controls wildcard expansion in the models endpoint. Defaults to the local catalog.<br>Possible values: `catalog`, `disabled`.|
 |`llm.pathPrefix`|string|pathPrefix mounts the standard LLM endpoints under this path, for example /foo/v1/messages.<br>Defaults to the root. A non-empty prefix must start with `/`. Trailing slashes are ignored.<br>The prefix is removed before model routing.|
 |`llm.gateways`|string|gateways attaches the LLM routes to named gateways. This can take the form of `<gateway-name>` or `<gateway-name>/<listener-name>` to attach to a specific listener within a gateway.<br>When omitted and a gateway named `default` exists, the LLM API routes attach to it unless `port` is set.|
-|`llm.backendOnly`|boolean|backendOnly defines the models without serving them on any listener. A route reaches them by<br>naming the backend `llm:router`. Cannot be used with `gateways`, `port` or `tls`.|
 |`llm.port`|integer|port defines the port to serve the LLM routes under. Deprecated; use `gateways` instead.|
 |`llm.tls`|object|tls defines the TLS settings to serve the LLM routes under when using `port`. Deprecated; use `gateways` instead.|
 |`llm.tls.mode`|enum|Certificate source mode. Static mode uses cert/key as the leaf certificate; dynamic CA<br>mode uses cert/key as a CA for on-demand SNI leaf certificate issuance.<br>Unused when `spiffe` is set.<br>Possible values: `static`, `dynamicCa`.|
@@ -6461,7 +6460,6 @@
 |`llm.policies.retry.condition`|string|CEL expression evaluated against each response to decide whether to retry. A response<br>is retried when its status code is in `codes` *or* this expression evaluates to `true`.|
 |`mcp`|object|mcp defines a set of MCP servers exposed by the proxy. When configured, the MCP servers will be<br>served under the attached `gateways` at /mcp and /sse.<br>All MCP servers listed will be served as a single virtual MCP server.|
 |`mcp.gateways`|string|gateways attaches the MCP routes to named gateways. This can take the form of `<gateway-name>` or `<gateway-name>/<listener-name>` to attach to a specific listener within a gateway.<br>When omitted and a gateway named `default` exists, the MCP routes attach to it unless port is set.|
-|`mcp.backendOnly`|boolean|backendOnly defines the MCP servers without serving them on any listener. A route reaches<br>them by naming the backend `mcp:router`. Cannot be used with `gateways` or `port`.|
 |`mcp.port`|integer|port defines the port to serve the LLM routes under. Deprecated; use `gateways` instead.|
 |`mcp.targets`|[]object|MCP server targets to multiplex together.|
 |`mcp.targets[].sse`|object|Connect to a remote MCP server over HTTP with Server-Sent Events (SSE) streaming.|

@@ -4028,7 +4028,7 @@ gateways:
     port: 15031
     bindAddress: 127.0.0.1
 llm:
-  backendOnly: true
+  gateways: llm-internal
   models:
   - name: gpt-5
     provider: openAI
@@ -4051,13 +4051,22 @@ binds:
       policies:
         substrateEgress: &egressPolicy
           host: {api}
-    - name: llm-internal
-      hostnames:
-      - llm.internal
-      backends:
-      - backend: llm:router
-      policies:
-        substrateEgress: *egressPolicy
+  - name: llm-internal
+    hostname: llm.internal
+    protocol: HTTP
+    routes: []
+policies:
+- name:
+    name: llm-egress
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: default
+      gatewayNamespace: default
+      listenerName: llm-internal
+  phase: route
+  policy:
+    substrateEgress: *egressPolicy
 "#,
 		api = api.address,
 		// A provider named by host, as a real one is: the upstream Host is then rewritten to it.
@@ -4420,7 +4429,7 @@ gateways:
     port: 15033
     bindAddress: 127.0.0.1
 mcp:
-  backendOnly: true
+  gateways: mcp-internal
   endpoints:
   - path: /solo/mcp
     targets:
@@ -4449,13 +4458,22 @@ binds:
       policies:
         substrateEgress: &egressPolicy
           host: {api}
-    - name: mcp-internal
-      hostnames:
-      - mcp.internal
-      backends:
-      - backend: mcp:router
-      policies:
-        substrateEgress: *egressPolicy
+  - name: mcp-internal
+    hostname: mcp.internal
+    protocol: HTTP
+    routes: []
+policies:
+- name:
+    name: mcp-egress
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: default
+      gatewayNamespace: default
+      listenerName: mcp-internal
+  phase: route
+  policy:
+    substrateEgress: *egressPolicy
 "#,
 		api = api.address,
 		alpha = alpha.address().port(),
@@ -4525,12 +4543,15 @@ binds:
 	// An actor whose policy has no rule for `mcp.internal` is denied by the egress policy itself.
 	let alpha_requests = alpha.received_requests().await.unwrap().len();
 	policy.lock().unwrap().rules = vec![];
-	for path in ["/solo/mcp", "/absent/mcp"] {
-		let (_, status, body) =
-			ActorMcpSession::initialize(&gateway, EGRESS_BIND, path, CALLER_TOKEN).await;
-		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-		assert_eq!(body, "actor egress policy denied", "{path}");
-	}
+	let (_, status, body) =
+		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/solo/mcp", CALLER_TOKEN).await;
+	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+	assert_eq!(body, "actor egress policy denied");
+	// The egress policy is a route policy, and no route matches a path no server is served
+	// under. So this actor can tell which paths exist, but reaches none of them.
+	let (_, status, body) =
+		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/absent/mcp", CALLER_TOKEN).await;
+	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 	assert_eq!(
 		alpha.received_requests().await.unwrap().len(),
 		alpha_requests
@@ -4657,7 +4678,7 @@ gateways:
     port: 15037
     bindAddress: 127.0.0.1
 mcp:
-  backendOnly: true
+  gateways: mcp-internal
   endpoints:
   - path: /solo/mcp
     targets:
@@ -4668,19 +4689,26 @@ binds:
 - mode: internal
   protocol: AUTO
   listeners:
-  - protocol: HTTPS
+  - name: mcp-internal
+    hostname: mcp.internal
+    protocol: HTTPS
     tls:
       cert: {certs}/cert.pem
       key: {certs}/key.pem
-    routes:
-    - name: mcp-internal
-      hostnames:
-      - mcp.internal
-      backends:
-      - backend: mcp:router
-      policies:
-        substrateEgress:
-          host: {api}
+    routes: []
+policies:
+- name:
+    name: mcp-egress
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: default
+      gatewayNamespace: default
+      listenerName: mcp-internal
+  phase: route
+  policy:
+    substrateEgress: 
+      host: {api}
 "#,
 		api = api.address,
 		alpha = alpha.address().port(),

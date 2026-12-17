@@ -98,38 +98,30 @@ is refused as before.
 Access is by authority only. An actor allowed `llm.internal` may call every
 model, and an actor allowed `mcp.internal` may call every MCP server.
 
-### Models
+### Listeners
 
-`backend: llm:router` names the model router of the top-level `llm:` section.
+The `llm:` and `mcp:` sections attach to listeners of the internal bind, one
+with `hostname: llm.internal` and one with `hostname: mcp.internal`, which
+they name in `gateways` as they would name a gateway. A named listener of a
+bind can be referenced this way. The sections bring their own routes, so the
+listeners have none, and a top-level policy that targets each listener with
+`phase: route` puts `substrateEgress` on those routes.
+
+A path that no route of the listener matches gets 404 before any route policy
+runs. So an actor whose policy does not allow the name can tell which paths
+exist, though it is refused on each of them.
+
 Where a model has a key, the gateway's key replaces the one in the actor's
-request, as for any caller.
-
-### MCP servers
-
-`backend: mcp:router` names the endpoint router of the top-level `mcp:`
-section, which the section defines when it has `gateways` or is `backendOnly`.
-It is to the MCP servers what `llm:router` is to the models: one backend that
-resolves each request to the backend of one server, here by the request path,
-including that server's `/.well-known/...` paths. A path under which no server is served
-gets 404, after the route's policies have run.
-
-The backend policies of a server and of the section apply, such as MCP
-authentication, MCP authorization and `backendAuth`. Their route policies
-stay with the section's own routes, as the request policies of the `llm:`
-section stay with its route.
-
-The caller's `Authorization` header reaches the MCP server, so a server can
-authenticate the caller itself; `backendAuth` in a target's `policies`
-replaces it with a credential the gateway holds.
+request, as for any caller. The caller's `Authorization` header reaches an MCP
+server, so a server can authenticate the caller itself; `backendAuth` in a
+target's `policies` replaces it with a credential the gateway holds.
 
 ### Stored entries
 
-With `backendOnly: true` a section serves on no listener of its own, neither
-its default port nor a gateway, and only defines its router backend. With
-`config.storage.mode: hybrid` the `llm:` and `mcp:` sections can be empty
-in the file. A stored `llm.model` joins `llm.models`, and a stored
-`mcp.target` whose value has `endpoint: /<name>/mcp` joins the server at that
-path, which the router serves as soon as the gateway reloads.
+With `config.storage.mode: hybrid` the `llm:` and `mcp:` sections can hold
+only `gateways` in the file. A stored `llm.model` joins `llm.models`, and a
+stored `mcp.target` whose value has `endpoint: /<name>/mcp` joins the server
+at that path, which its listener serves as soon as the gateway reloads.
 
 Entries are written through the gateway's REST API, `/api/config/resources`.
 The `ui:` section serves it on a named gateway, so the admin server stays on
