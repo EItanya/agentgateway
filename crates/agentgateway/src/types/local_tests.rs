@@ -3243,36 +3243,88 @@ binds:
 	);
 }
 
-/// PROOF OF CONCEPT: the `llm:` and `mcp:` sections of Substrate's egress gateway config hold no
-/// model and no server; those come from the config store.
+/// PROOF OF CONCEPT: `backendOnly` sections define their router backends and serve on no listener,
+/// not their default ports and not the `default` gateway. Substrate's egress gateway config holds
+/// them empty; the models and servers come from the config store.
 #[tokio::test]
-async fn empty_llm_and_mcp_sections_attached_to_a_gateway_load() {
+async fn backend_only_llm_and_mcp_sections_open_no_listener() {
 	let normalized = normalize_test_yaml(
 		r#"
 gateways:
-  catalog-loopback:
-    port: 15400
-    bindAddress: 127.0.0.1
+  default:
+    port: 8080
 llm:
-  gateways: catalog-loopback
+  backendOnly: true
 mcp:
-  gateways: catalog-loopback
+  backendOnly: true
+  endpoints:
+  - path: /time/mcp
+    targets:
+    - name: time
+      stdio:
+        cmd: uvx
+routes:
+- name: llm-internal
+  hostnames:
+  - llm.internal
+  backends:
+  - backend: llm:router
+- name: mcp-internal
+  hostnames:
+  - mcp.internal
+  backends:
+  - backend: mcp:router
 "#,
 	)
 	.await
-	.expect("sections without models or servers should load");
+	.expect("backendOnly sections should load");
 
-	// Neither section opens its default port.
 	assert_eq!(
 		normalized
 			.binds
 			.iter()
-			.map(|bind| bind.address.to_string())
+			.map(|bind| bind.address.port())
 			.collect::<Vec<_>>(),
-		["127.0.0.1:15400"]
+		[8080]
 	);
+	// Only the two routes that name the routers are served; neither section attached its own.
+	let served = normalized
+		.listener_routes
+		.iter()
+		.flat_map(|(_, routes)| routes)
+		.map(|route| route.name.name.as_str())
+		.collect::<Vec<_>>();
+	assert_eq!(served, ["llm-internal", "mcp-internal"]);
 	assert!(has_mcp_router(&normalized));
 	assert!(normalized.backends.iter().any(
 		|backend| matches!(&backend.backend, Backend::LLMRouter(name, _) if name.name.as_str() == "llm:router")
 	));
+}
+
+#[tokio::test]
+async fn backend_only_cannot_be_combined_with_a_listener() {
+	for (section, listener) in [
+		("llm", "gateways: default"),
+		("llm", "port: 4001"),
+		("mcp", "gateways: default"),
+		("mcp", "port: 3001"),
+	] {
+		let err = normalize_test_yaml(&format!(
+			r#"
+gateways:
+  default:
+    port: 8080
+{section}:
+  backendOnly: true
+  {listener}
+"#
+		))
+		.await
+		.expect_err("backendOnly with a listener should be rejected");
+
+		assert!(
+			err.to_string().contains(&format!("{section}.backendOnly")),
+			"{section} with {listener}: {err}"
+		);
+	}
 }

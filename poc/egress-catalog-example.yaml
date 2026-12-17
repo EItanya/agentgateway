@@ -7,7 +7,7 @@
 #
 # The catalog is not in this file. It is kept in the gateway's config store (a database)
 # and written through the gateway's REST API; see the end of this file. The file only
-# switches the store on and gives the catalog a place to attach.
+# switches the store on and declares the two sections the catalog fills.
 #
 # This file is a fragment, not a config. It holds four additions, one per top-level key
 # of the stock config. Nothing in the stock config is changed or removed.
@@ -27,32 +27,24 @@ config:
   storage:
     mode: hybrid
 
-# 2. Under the existing top-level `gateways:`, next to `egress:`.
+# 2. Two new top-level keys, both empty: the models and the MCP servers come from the
+# store. `backendOnly` keeps the sections off every listener: without it they open ports
+# 4000 and 3000 on every address, or attach to a gateway. They only define the backends
+# `llm:router` and `mcp:router`, which the routes of step 3 name.
 #
-# The `llm:` and `mcp:` sections must attach to a gateway, or they open ports 4000 and
-# 3000 on every address. This gateway exists only to hold them. It listens on loopback,
-# and under the stock `frontendPolicies.connect.mode: tunnel` it answers a plain request
-# with 405, so it serves nothing. An actor's CONNECT cannot select it either: tunnel
-# re-entry only matches binds on an unspecified address. Any free port will do.
-gateways:
-  catalog-loopback:
-    port: 15400
-    bindAddress: 127.0.0.1
-
-# 3. Two new top-level keys, both empty: the models and the MCP servers come from the
-# store. A stored `llm.model` joins `llm.models`. A stored `mcp.target` with an
-# `endpoint` joins the MCP server served under that path. Entries written here, as
-# `llm.models` and `mcp.endpoints`, are served too, and the store cannot change them.
+# A stored `llm.model` joins `llm.models`. A stored `mcp.target` with an `endpoint` joins
+# the MCP server served under that path. Entries written here, as `llm.models` and
+# `mcp.endpoints`, are served too, and the store cannot change them.
 #
 # Every actor whose egress policy has a host rule for llm.internal may call every model,
 # and every actor with a rule for mcp.internal may call every MCP server: the gateway
 # keeps no per-actor list.
 llm:
-  gateways: catalog-loopback
+  backendOnly: true
 mcp:
-  gateways: catalog-loopback
+  backendOnly: true
 
-# 4. Two more routes in the existing internal bind (`binds: - mode: internal`), in the
+# 3. Two more routes in the existing internal bind (`binds: - mode: internal`), in the
 # `routes:` list of its `protocol: HTTP` listener, next to the stock route with the
 # dynamic backend. Order does not matter: the hostname selects the route.
 #
@@ -82,8 +74,24 @@ binds:
       policies:
         substrateEgress: *egressPolicy
 
-# The catalog is written through the REST API of the gateway's admin server (ADMIN_ADDR,
-# localhost:15000 by default). Each call creates or replaces the resources it names.
+# 4. Under the existing top-level `gateways:`, next to `egress:`, and one new top-level
+# key. The `ui:` section serves the gateway's REST API, /api/config among it, on the
+# gateway it names, so the catalog is written without opening the admin server (which
+# also serves /quitquitquit and /config_dump). The stock config sets
+# `frontendPolicies.connect.mode: tunnel` for every gateway; `frontendPolicies` on this
+# gateway override it for its port, so that it answers plain requests. Add sign-in under
+# `ui.policies` (jwtAuth, apiKey, basicAuth, authorization, ...).
+gateways:
+  catalog-api:
+    port: 15010
+    frontendPolicies:
+      connect:
+        mode: deny
+ui:
+  gateways: catalog-api
+
+# The catalog is written through that REST API. Each call creates or replaces the
+# resources it names.
 #
 #   An MCP server with one upstream, reached at http://mcp.internal/github/mcp:
 #

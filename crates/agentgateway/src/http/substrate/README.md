@@ -107,10 +107,10 @@ request, as for any caller.
 ### MCP servers
 
 `backend: mcp:router` names the endpoint router of the top-level `mcp:`
-section, which the section defines when it has `gateways`. It is to the MCP
-servers what `llm:router` is to the models: one backend that resolves each
-request to the backend of one server, here by the request path, including
-that server's `/.well-known/...` paths. A path under which no server is served
+section, which the section defines when it has `gateways` or is `backendOnly`.
+It is to the MCP servers what `llm:router` is to the models: one backend that
+resolves each request to the backend of one server, here by the request path,
+including that server's `/.well-known/...` paths. A path under which no server is served
 gets 404, after the route's policies have run.
 
 The backend policies of a server and of the section apply, such as MCP
@@ -124,8 +124,17 @@ replaces it with a credential the gateway holds.
 
 ### Stored entries
 
-With `config.storage.mode: hybrid` the `llm:` and `mcp:` sections can be empty
+With `backendOnly: true` a section serves on no listener of its own, neither
+its default port nor a gateway, and only defines its router backend. With
+`config.storage.mode: hybrid` the `llm:` and `mcp:` sections can be empty
 in the file. A stored `llm.model` joins `llm.models`, and a stored
 `mcp.target` whose value has `endpoint: /<name>/mcp` joins the server at that
-path, which the router serves as soon as the gateway reloads. See
+path, which the router serves as soon as the gateway reloads.
+
+Entries are written through the gateway's REST API, `/api/config/resources`.
+The `ui:` section serves it on a named gateway, so the admin server stays on
+loopback. The egress config sets `frontendPolicies.connect.mode: tunnel` at
+the top level, under which a gateway answers only CONNECT. `frontendPolicies`
+on a gateway override the top-level ones for its port, so the gateway that
+serves the API sets `connect.mode: deny` and answers plain requests. See
 `poc/egress-catalog-example.yaml`.

@@ -570,13 +570,10 @@ gateways:
   egress:
     port: 15035
     bindAddress: 127.0.0.1
-  catalog-loopback:
-    port: 15036
-    bindAddress: 127.0.0.1
 llm:
-  gateways: catalog-loopback
+  backendOnly: true
 mcp:
-  gateways: catalog-loopback
+  backendOnly: true
 binds:
 - mode: internal
   protocol: AUTO
@@ -662,7 +659,7 @@ binds:
 	}
 }
 
-fn catalog_config(database_url: &str, loopback_port: u16) -> String {
+fn catalog_config(database_url: &str) -> String {
 	format!(
 		r#"
 config:
@@ -673,15 +670,12 @@ config:
 gateways:
   default:
     port: $PORT
-  catalog-loopback:
-    port: {loopback_port}
-    bindAddress: 127.0.0.1
 ui:
   gateways: default
 llm:
-  gateways: catalog-loopback
+  backendOnly: true
 mcp:
-  gateways: catalog-loopback
+  backendOnly: true
 routes:
 - name: llm-internal
   gateways: default
@@ -724,7 +718,7 @@ async fn hybrid_catalog_entries_are_served_through_the_routers() -> anyhow::Resu
 	let mcp_host =
 		|server: &wiremock::MockServer| format!("http://localhost:{}/mcp", server.address().port());
 
-	let gateway = AgentGateway::new(catalog_config(&database_url, unused_port()?)).await?;
+	let gateway = AgentGateway::new(catalog_config(&database_url)).await?;
 	let front = FrontDoor {
 		port: gateway.port(),
 		client: reqwest::Client::new(),
@@ -827,7 +821,7 @@ async fn hybrid_catalog_entries_are_served_through_the_routers() -> anyhow::Resu
 	let ports = egress.reload().await?;
 	// The stored entries join the file's sections, so neither section opens its default port. The
 	// internal bind has port 0 and opens no socket.
-	assert_eq!(ports, [15035, 15036, 0]);
+	assert_eq!(ports, [15035, 0]);
 	let (mut solo, status, body) = egress.mcp("/solo/mcp").await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(solo.tool_names().await, ["alpha_echo"]);

@@ -453,6 +453,13 @@ pub struct LocalLLMConfig {
 	#[serde(default, deserialize_with = "de_gateway_refs")]
 	#[cfg_attr(feature = "schema", schemars(with = "LocalGatewayRefs"))]
 	gateways: Vec<Strng>,
+	/// backendOnly defines the models without serving them on any listener. A route reaches them by
+	/// naming the backend `llm:router`. Cannot be used with `gateways`, `port` or `tls`.
+	// PROOF OF CONCEPT, a question for the maintainers: an explicitly empty `gateways: []` could
+	// carry this meaning instead of a new field. Today an empty list means the same as an omitted
+	// one (the `default` gateway, or the section's own port), so that would change what it does.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	backend_only: bool,
 	/// port defines the port to serve the LLM routes under. Deprecated; use `gateways` instead.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	port: Option<u16>,
@@ -614,6 +621,12 @@ pub struct LocalSimpleMcpConfig {
 	#[serde(default, deserialize_with = "de_gateway_refs")]
 	#[cfg_attr(feature = "schema", schemars(with = "LocalGatewayRefs"))]
 	gateways: Vec<Strng>,
+	/// backendOnly defines the MCP servers without serving them on any listener. A route reaches
+	/// them by naming the backend `mcp:router`. Cannot be used with `gateways` or `port`.
+	// PROOF OF CONCEPT, a question for the maintainers: see `LocalLLMConfig::backend_only` for the
+	// alternative of an explicitly empty `gateways: []`.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	backend_only: bool,
 	/// port defines the port to serve the LLM routes under. Deprecated; use `gateways` instead.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	port: Option<u16>,
@@ -1206,6 +1219,22 @@ enum LocalGatewayRefs {
 	Many(Vec<Strng>),
 }
 
+impl LocalLLMConfig {
+	/// Whether the section serves on a port of its own: it names no gateway and is not
+	/// `backendOnly`.
+	fn opens_own_port(&self) -> bool {
+		self.gateways.is_empty() && !self.backend_only
+	}
+}
+
+impl LocalSimpleMcpConfig {
+	/// Whether the section serves on a port of its own: it names no gateway and is not
+	/// `backendOnly`.
+	fn opens_own_port(&self) -> bool {
+		self.gateways.is_empty() && !self.backend_only
+	}
+}
+
 fn de_gateway_refs<'de, D>(deserializer: D) -> Result<Vec<Strng>, D::Error>
 where
 	D: Deserializer<'de>,
@@ -1237,6 +1266,12 @@ struct LocalGateway {
 	/// tls enables HTTPS for this gateway. Maybe not be set with `listeners`
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	tls: Option<LocalTLSServerConfig>,
+	/// frontendPolicies overrides the top-level `frontendPolicies` for connections to the port of
+	/// this gateway. A policy that is not set here is taken from the top level.
+	// PROOF OF CONCEPT: lets one gateway of a file config differ from the others, for example in
+	// `connect.mode`. The policy store already resolves frontend policies by port.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	frontend_policies: Option<LocalFrontendPolicies>,
 	#[serde(flatten)]
 	policies: LocalGatewayPolicy,
 }
@@ -3574,7 +3609,7 @@ async fn convert(
 	}
 
 	if let Some(llm_config) = llm {
-		if llm_config.gateways.is_empty() {
+		if llm_config.opens_own_port() {
 			let (llm_bind, llm_routes, llm_policies, llm_backends) = Box::pin(convert_llm_config(
 				resources,
 				config,
@@ -3603,7 +3638,7 @@ async fn convert(
 		}
 	}
 	if let Some(mcp_config) = mcp {
-		if mcp_config.gateways.is_empty() {
+		if mcp_config.opens_own_port() {
 			let (mcp_bind, mcp_routes, mcp_policies, mcp_backends) = Box::pin(convert_mcp_config(
 				resources,
 				config,
@@ -3665,7 +3700,8 @@ async fn convert(
 	}
 
 	// Add frontend policies targeted to this listener
-	all_policies.extend_from_slice(&split_frontend_policies(gateway, frontend_policies).await?);
+	all_policies
+		.extend_from_slice(&split_frontend_policies("frontend", gateway, frontend_policies).await?);
 	let normalized = NormalizedLocalConfig {
 		standard_attributes,
 		session_attribute,
@@ -3711,7 +3747,7 @@ fn apply_implicit_default_gateway(config: &mut LocalConfig) {
 
 	if let Some(llm) = &mut config.llm
 		&& default_has_http
-		&& llm.gateways.is_empty()
+		&& llm.opens_own_port()
 		&& llm.port.is_none()
 		&& llm.tls.is_none()
 	{
@@ -3720,7 +3756,7 @@ fn apply_implicit_default_gateway(config: &mut LocalConfig) {
 
 	if let Some(mcp) = &mut config.mcp
 		&& default_has_http
-		&& mcp.gateways.is_empty()
+		&& mcp.opens_own_port()
 		&& mcp.port.is_none()
 	{
 		mcp.gateways.push(default_gateway);
@@ -3828,11 +3864,23 @@ fn validate_local_listener_ports(config: &LocalConfig) -> anyhow::Result<()> {
 	{
 		bail!("mcp.gateways cannot be used with mcp.port");
 	}
+	if let Some(llm) = &config.llm
+		&& llm.backend_only
+		&& (!llm.gateways.is_empty() || llm.port.is_some() || llm.tls.is_some())
+	{
+		bail!("llm.backendOnly cannot be used with llm.gateways, llm.port or llm.tls");
+	}
 	if let Some(mcp) = &config.mcp
-		&& mcp.gateways.is_empty()
+		&& mcp.backend_only
+		&& (!mcp.gateways.is_empty() || mcp.port.is_some())
+	{
+		bail!("mcp.backendOnly cannot be used with mcp.gateways or mcp.port");
+	}
+	if let Some(mcp) = &config.mcp
+		&& mcp.opens_own_port()
 		&& !mcp.endpoints.is_empty()
 	{
-		bail!("mcp.endpoints requires mcp.gateways");
+		bail!("mcp.endpoints requires mcp.gateways or mcp.backendOnly");
 	}
 	if let Some(ui) = &config.ui
 		&& ui.gateways.is_empty()
@@ -3847,8 +3895,8 @@ fn validate_local_listener_ports(config: &LocalConfig) -> anyhow::Result<()> {
 		);
 	}
 	if let (Some(llm), Some(mcp)) = (&config.llm, &config.mcp)
-		&& llm.gateways.is_empty()
-		&& mcp.gateways.is_empty()
+		&& llm.opens_own_port()
+		&& mcp.opens_own_port()
 		&& llm.port.unwrap_or(DEFAULT_LLM_PORT) == mcp.port.unwrap_or(DEFAULT_MCP_PORT)
 	{
 		let port = llm.port.unwrap_or(DEFAULT_LLM_PORT);
@@ -3857,7 +3905,7 @@ fn validate_local_listener_ports(config: &LocalConfig) -> anyhow::Result<()> {
 		);
 	}
 	if let Some(llm) = &config.llm
-		&& llm.gateways.is_empty()
+		&& llm.opens_own_port()
 	{
 		insert_local_listener_port(
 			llm.port.unwrap_or(DEFAULT_LLM_PORT),
@@ -3869,7 +3917,7 @@ fn validate_local_listener_ports(config: &LocalConfig) -> anyhow::Result<()> {
 		)?;
 	}
 	if let Some(mcp) = &config.mcp
-		&& mcp.gateways.is_empty()
+		&& mcp.opens_own_port()
 	{
 		insert_local_listener_port(
 			mcp.port.unwrap_or(DEFAULT_MCP_PORT),
@@ -3918,10 +3966,19 @@ async fn convert_gateways(
 	all_policies: &mut Vec<TargetedPolicy>,
 ) -> anyhow::Result<LocalGatewayReferences> {
 	let mut refs = LocalGatewayReferences::new();
-	for (gateway_name, gateway_config) in gateways {
+	for (gateway_name, mut gateway_config) in gateways {
 		let port = gateway_config
 			.port
 			.with_context(|| format!("gateways.{gateway_name}.port is required"))?;
+		if let Some(frontend_policies) = gateway_config.frontend_policies.take() {
+			let port_target = ListenerTarget {
+				port: Some(port),
+				..gateway.clone()
+			};
+			let key_prefix = format!("frontend/gateways/{gateway_name}");
+			all_policies
+				.extend(split_frontend_policies(&key_prefix, port_target, frontend_policies).await?);
+		}
 		let mut listeners = ListenerSet::default();
 		if gateway_config.listeners.is_empty() {
 			let listener = LocalGatewayListener {
@@ -4896,6 +4953,7 @@ async fn convert_llm_config(
 		discovery,
 		path_prefix,
 		gateways: _,
+		backend_only: _,
 		port,
 		tls,
 		providers,
@@ -5451,6 +5509,7 @@ async fn convert_mcp_config(
 )> {
 	let LocalSimpleMcpConfig {
 		gateways: _,
+		backend_only: _,
 		port,
 		backend,
 		policies,
@@ -5834,13 +5893,14 @@ pub struct AttachedPolicyContext<'a> {
 }
 
 async fn split_frontend_policies(
+	key_prefix: &str,
 	gateway: ListenerTarget,
 	pol: LocalFrontendPolicies,
 ) -> Result<Vec<TargetedPolicy>, Error> {
 	let mut pols = Vec::new();
 
 	let mut add = |p: FrontendPolicy, name: &str| {
-		let key = strng::format!("frontend/{name}");
+		let key = strng::format!("{key_prefix}/{name}");
 		pols.push(TargetedPolicy {
 			key: key.clone(),
 			name: None,

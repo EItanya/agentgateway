@@ -3923,6 +3923,53 @@ pub(in crate::tests) fn actor_get_request(host: &str, path: &str) -> ::http::Req
 		.unwrap()
 }
 
+/// PROOF OF CONCEPT. `frontendPolicies` on a gateway override the top-level ones for its port, so
+/// one gateway of a config can answer plain requests while the others take only CONNECT tunnels.
+#[tokio::test]
+async fn gateway_frontend_policies_override_the_connect_mode_of_one_port() {
+	let gateway = crate::tests::llm::setup_local_llm_config(
+		r#"
+frontendPolicies:
+  connect:
+    mode: tunnel
+gateways:
+  egress:
+    port: 15041
+    bindAddress: 127.0.0.1
+  api:
+    port: 15042
+    bindAddress: 127.0.0.1
+    frontendPolicies:
+      connect:
+        mode: deny
+routes:
+- name: tunneled
+  gateways: egress
+  policies:
+    directResponse:
+      status: 200
+      body: tunneled
+- name: plain
+  gateways: api
+  policies:
+    directResponse:
+      status: 200
+      body: plain
+"#,
+	)
+	.await;
+	let get = || actor_get_request("api.internal", "/");
+
+	// The top-level policy still applies to the gateway that sets none of its own.
+	let (status, _, _) = actor_exchange(gateway.serve_tunnel(strng::new("bind/15041")), get()).await;
+	assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+	let (status, _, body) =
+		actor_exchange(gateway.serve_tunnel(strng::new("bind/15042")), get()).await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(body, "plain");
+}
+
 /// PROOF OF CONCEPT. The config has the shape of `poc/egress-catalog-example.yaml` merged into
 /// Substrate's egress gateway config, without TLS and with test addresses.
 ///
@@ -3980,11 +4027,8 @@ gateways:
   egress:
     port: 15031
     bindAddress: 127.0.0.1
-  llm-loopback:
-    port: 15032
-    bindAddress: 127.0.0.1
 llm:
-  gateways: llm-loopback
+  backendOnly: true
   models:
   - name: gpt-5
     provider: openAI
@@ -4375,11 +4419,8 @@ gateways:
   egress:
     port: 15033
     bindAddress: 127.0.0.1
-  catalog-loopback:
-    port: 15034
-    bindAddress: 127.0.0.1
 mcp:
-  gateways: catalog-loopback
+  backendOnly: true
   endpoints:
   - path: /solo/mcp
     targets:
@@ -4615,11 +4656,8 @@ gateways:
   egress:
     port: 15037
     bindAddress: 127.0.0.1
-  catalog-loopback:
-    port: 15038
-    bindAddress: 127.0.0.1
 mcp:
-  gateways: catalog-loopback
+  backendOnly: true
   endpoints:
   - path: /solo/mcp
     targets:

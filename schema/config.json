@@ -12792,6 +12792,17 @@
             }
           ]
         },
+        "frontendPolicies": {
+          "description": "frontendPolicies overrides the top-level `frontendPolicies` for connections to the port of\nthis gateway. A policy that is not set here is taken from the top level.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalFrontendPolicies"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "oidc": {
           "description": "Authenticate browser requests with OIDC authorization code flow.",
           "anyOf": [
@@ -13211,6 +13222,10 @@
           "description": "gateways attaches the LLM routes to named gateways. This can take the form of `<gateway-name>` or `<gateway-name>/<listener-name>` to attach to a specific listener within a gateway.\nWhen omitted and a gateway named `default` exists, the LLM API routes attach to it unless `port` is set.",
           "$ref": "#/$defs/LocalGatewayRefs",
           "default": []
+        },
+        "backendOnly": {
+          "description": "backendOnly defines the models without serving them on any listener. A route reaches them by\nnaming the backend `llm:router`. Cannot be used with `gateways`, `port` or `tls`.",
+          "type": "boolean"
         },
         "port": {
           "description": "port defines the port to serve the LLM routes under. Deprecated; use `gateways` instead.",
@@ -14429,6 +14444,10 @@
           "$ref": "#/$defs/LocalGatewayRefs",
           "default": []
         },
+        "backendOnly": {
+          "description": "backendOnly defines the MCP servers without serving them on any listener. A route reaches\nthem by naming the backend `mcp:router`. Cannot be used with `gateways` or `port`.",
+          "type": "boolean"
+        },
         "port": {
           "description": "port defines the port to serve the LLM routes under. Deprecated; use `gateways` instead.",
           "type": [
@@ -15130,6 +15149,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/LocalTLSServerConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "frontendPolicies": {
+          "description": "frontendPolicies overrides the top-level `frontendPolicies` for connections to the port of\nthis gateway. A policy that is not set here is taken from the top level.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalFrontendPolicies"
             },
             {
               "type": "null"
