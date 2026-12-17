@@ -1,6 +1,7 @@
 mod apps;
 pub(crate) mod auth;
 pub(crate) mod dns_rebinding;
+mod endpoint_router;
 pub(crate) mod guardrails;
 mod handler;
 mod listcache;
@@ -21,6 +22,7 @@ use std::time::Duration;
 
 use agent_core::strng::Strng;
 use axum_core::BoxError;
+pub use endpoint_router::EndpointRouter;
 pub use listcache::{ListCache, ListResponses};
 use prometheus_client::encoding::{EncodeLabelValue, LabelValueEncoder};
 pub use rbac::{McpAuthorization, McpAuthorizationSet, ResourceId, ResourceType};

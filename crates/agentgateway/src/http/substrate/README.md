@@ -106,13 +106,17 @@ request, as for any caller.
 
 ### MCP servers
 
-The top-level `mcp:` section publishes its routes, one per MCP server, as the
-route group `mcp:router` when it has `gateways`. `routeGroup: mcp:router` on a
-route delegates to it. A request goes to the server whose path its own path
-starts with, including that server's `/.well-known/...` paths, and a server's
-`policies` and the section's shared `policies` apply as they do on the
-section's gateway. A path under which no server is served gets 404, before any
-policy runs.
+`backend: mcp:router` names the endpoint router of the top-level `mcp:`
+section, which the section defines when it has `gateways`. It is to the MCP
+servers what `llm:router` is to the models: one backend that resolves each
+request to the backend of one server, here by the request path, including
+that server's `/.well-known/...` paths. A path under which no server is served
+gets 404, after the route's policies have run.
+
+The backend policies of a server and of the section apply, such as MCP
+authentication, MCP authorization and `backendAuth`. Their route policies
+stay with the section's own routes, as the request policies of the `llm:`
+section stay with its route.
 
 The caller's `Authorization` header reaches the MCP server, so a server can
 authenticate the caller itself; `backendAuth` in a target's `policies`
@@ -123,5 +127,5 @@ replaces it with a credential the gateway holds.
 With `config.storage.mode: hybrid` the `llm:` and `mcp:` sections can be empty
 in the file. A stored `llm.model` joins `llm.models`, and a stored
 `mcp.target` whose value has `endpoint: /<name>/mcp` joins the server at that
-path, which the route group serves as soon as the gateway reloads. See
+path, which the router serves as soon as the gateway reloads. See
 `poc/egress-catalog-example.yaml`.

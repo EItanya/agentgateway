@@ -4412,7 +4412,7 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - routeGroup: mcp:router
+      - backend: mcp:router
       policies:
         substrateEgress: *egressPolicy
 "#,
@@ -4484,10 +4484,12 @@ binds:
 	// An actor whose policy has no rule for `mcp.internal` is denied by the egress policy itself.
 	let alpha_requests = alpha.received_requests().await.unwrap().len();
 	policy.lock().unwrap().rules = vec![];
-	let (_, status, body) =
-		ActorMcpSession::initialize(&gateway, EGRESS_BIND, "/solo/mcp", CALLER_TOKEN).await;
-	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-	assert_eq!(body, "actor egress policy denied");
+	for path in ["/solo/mcp", "/absent/mcp"] {
+		let (_, status, body) =
+			ActorMcpSession::initialize(&gateway, EGRESS_BIND, path, CALLER_TOKEN).await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+		assert_eq!(body, "actor egress policy denied", "{path}");
+	}
 	assert_eq!(
 		alpha.received_requests().await.unwrap().len(),
 		alpha_requests
@@ -4637,7 +4639,7 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - routeGroup: mcp:router
+      - backend: mcp:router
       policies:
         substrateEgress:
           host: {api}

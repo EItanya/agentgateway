@@ -2329,10 +2329,6 @@ impl StoreUpdater {
 			old_route_groups.remove(&rg_key);
 			next_state.route_groups.insert(rg_key.clone());
 			for r in routes {
-				// Track the routes of a group like listener routes, so that a route dropped from a group
-				// that itself stays is removed.
-				old_routes.remove(&r.key);
-				next_state.routes.insert(r.key.clone());
 				s.insert_route_into_group(r, rg_key.clone());
 			}
 		}

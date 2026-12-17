@@ -599,7 +599,7 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - routeGroup: mcp:router
+      - backend: mcp:router
       policies:
         substrateEgress: *egressPolicy
 "#,
@@ -694,7 +694,7 @@ routes:
   hostnames:
   - mcp.internal
   backends:
-  - routeGroup: mcp:router
+  - backend: mcp:router
 "#,
 	)
 }

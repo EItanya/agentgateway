@@ -50,11 +50,6 @@ type LocalTransformationPolicy = LocalExplicitOrConditional<Transformation>;
 type LocalMcpGuardrails = crate::mcp::guardrails::McpGuardrails;
 const DEFAULT_LLM_PORT: u16 = 4000;
 const DEFAULT_MCP_PORT: u16 = 3000;
-/// PROOF OF CONCEPT: the route group that holds the routes of the top-level `mcp:` section, one
-/// per MCP server. A route on another listener serves every server of the section, whichever is
-/// added or removed later, by delegating to it: `routeGroup: mcp:router`. The name follows
-/// `llm:router`, the backend of the `llm:` section.
-const MCP_ROUTE_GROUP: &str = "mcp:router";
 
 /// Build the base configuration used by a standalone agentgateway instance.
 pub fn default_standalone_config(database_url: &str) -> serde_json::Value {
@@ -3380,7 +3375,6 @@ async fn convert(
 	let mut all_binds = vec![];
 	let mut all_listener_routes = vec![];
 	let mut all_listener_tcp_routes = vec![];
-	let mut all_route_groups = vec![];
 	let gateway_refs = Box::pin(convert_gateways(
 		resources,
 		config,
@@ -3482,6 +3476,7 @@ async fn convert(
 			| Backend::MCP(n, _)
 			| Backend::AI(n, _)
 			| Backend::LLMRouter(n, _)
+			| Backend::MCPRouter(n, _)
 			| Backend::Aws(n, _)
 			| Backend::Dynamic(n, _)
 			| Backend::Internal(n, _) => n == &name,
@@ -3623,7 +3618,7 @@ async fn convert(
 			all_policies.extend_from_slice(&mcp_policies);
 			all_backends.extend_from_slice(&mcp_backends);
 		} else {
-			let (mcp_backends, mcp_routes) = Box::pin(convert_attached_mcp(
+			let mcp_backends = Box::pin(convert_attached_mcp(
 				resources,
 				config,
 				gateway.clone(),
@@ -3634,7 +3629,6 @@ async fn convert(
 			))
 			.await?;
 			all_backends.extend(mcp_backends);
-			all_route_groups.push((strng::new(MCP_ROUTE_GROUP), mcp_routes));
 		}
 	}
 	if let Some(ui_config) = ui {
@@ -3650,11 +3644,9 @@ async fn convert(
 	}
 
 	// Convert route groups
+	let mut all_route_groups = vec![];
 	for rg in route_groups {
 		let rg_key = rg.name.clone();
-		if rg_key.as_str() == MCP_ROUTE_GROUP {
-			bail!("routeGroups.{rg_key} is reserved for the routes of the mcp section");
-		}
 		let mut routes = vec![];
 		for (idx, lr) in rg.routes.into_iter().enumerate() {
 			let route_group_listener_key: ListenerKey = strng::format!("routegroup/{rg_key}");
@@ -4292,7 +4284,7 @@ async fn convert_attached_mcp(
 	gateway_refs: &LocalGatewayReferences,
 	reserved_paths: &[(Strng, &str)],
 	all_listener_routes: &mut Vec<(ListenerKey, Vec<Route>)>,
-) -> anyhow::Result<(Vec<BackendWithPolicies>, Vec<Route>)> {
+) -> anyhow::Result<Vec<BackendWithPolicies>> {
 	let listeners =
 		resolve_gateway_references(gateway_refs, &mcp_config.gateways, GatewayRouteKind::Http)?;
 	let mut endpoints = std::mem::take(&mut mcp_config.endpoints);
@@ -4445,6 +4437,16 @@ async fn convert_attached_mcp(
 		);
 	}
 
+	// PROOF OF CONCEPT: `mcp:router` serves every MCP server of the section behind one backend, as
+	// `llm:router` serves every model, so a route on another listener can name it.
+	mcp_backends.push(BackendWithPolicies {
+		backend: Backend::MCPRouter(
+			local_name(strng::new("mcp:router")),
+			Arc::new(crate::mcp::EndpointRouter::from_routes(&routes)),
+		),
+		inline_policies: vec![],
+	});
+
 	for listener_key in listeners {
 		push_listener_routes(
 			all_listener_routes,
@@ -4452,7 +4454,7 @@ async fn convert_attached_mcp(
 			scoped_routes(&listener_key, routes.clone()),
 		);
 	}
-	Ok((mcp_backends, routes))
+	Ok(mcp_backends)
 }
 
 async fn convert_attached_ui(

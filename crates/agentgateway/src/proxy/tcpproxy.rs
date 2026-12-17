@@ -323,6 +323,7 @@ impl TCPProxy {
 			Backend::MCP(_, _)
 			| Backend::AI(_, _)
 			| Backend::LLMRouter(_, _)
+			| Backend::MCPRouter(_, _)
 			| Backend::Internal(_, _) => return Err(ProxyError::InvalidBackendType),
 		};
 		Ok(backend_call)

@@ -167,106 +167,67 @@ backends:
           prefixMode: conditional
           failureMode: failClosed
           sessionIdleTtl: 30m0s
-route_groups:
-  - - "mcp:router"
-    - - backends:
-          - backend: "/mcp:/mcp"
-            inlinePolicies:
-              - mcpAuthorization:
-                  rules:
-                    deny:
-                      - "mcp.tool.name == \"delete_db\""
-            weight: 1
-        inlinePolicies:
-          - requestHeaderModifier:
-              set:
-                x-shared: "true"
-          - cors:
-              allowCredentials: false
-              allowOrigins:
-                - "*"
-              maxAge: ~
-          - requestHeaderModifier:
-              set:
-                x-default: "true"
-        key: "mcp:/mcp"
-        matches:
-          - path:
-              pathPrefix: /mcp
-          - path:
-              pathPrefix: /.well-known/oauth-protected-resource/mcp
-          - path:
-              pathPrefix: /.well-known/oauth-authorization-server/mcp
-          - path:
-              pathPrefix: /sse
-          - path:
-              pathPrefix: /.well-known/oauth-protected-resource/sse
-          - path:
-              pathPrefix: /.well-known/oauth-authorization-server/sse
-        name: /mcp
-        namespace: internal
-      - backends:
-          - backend: "/mcp:/eng/mcp"
-            inlinePolicies:
-              - mcpAuthorization:
-                  rules:
-                    deny:
-                      - "mcp.tool.name == \"delete_db\""
-            weight: 1
-        inlinePolicies:
-          - requestHeaderModifier:
-              set:
-                x-shared: "true"
-          - cors:
-              allowCredentials: false
-              allowOrigins:
-                - "*"
-              maxAge: ~
-        key: "mcp:/eng/mcp"
-        matches:
-          - path:
-              pathPrefix: /eng/mcp
-          - path:
-              pathPrefix: /.well-known/oauth-protected-resource/eng/mcp
-          - path:
-              pathPrefix: /.well-known/oauth-authorization-server/eng/mcp
-        name: /eng/mcp
-        namespace: internal
-      - backends:
-          - backend: "/mcp:/sales/mcp"
-            inlinePolicies:
-              - mcpAuthorization:
-                  rules:
-                    allow:
-                      - "jwt.team == \"sales\""
-              - mcpAuthorization:
-                  rules:
-                    deny:
-                      - "mcp.tool.name == \"delete_db\""
-            weight: 1
-        inlinePolicies:
-          - requestHeaderModifier:
-              set:
-                x-shared: "true"
-          - cors:
-              allowCredentials: false
-              allowOrigins:
-                - "*"
-              maxAge: ~
-          - cors:
-              allowCredentials: false
-              allowOrigins:
-                - "https://sales.example.com"
-              maxAge: ~
-        key: "mcp:/sales/mcp"
-        matches:
-          - path:
-              pathPrefix: /sales/mcp
-          - path:
-              pathPrefix: /.well-known/oauth-protected-resource/sales/mcp
-          - path:
-              pathPrefix: /.well-known/oauth-authorization-server/sales/mcp
-        name: /sales/mcp
-        namespace: internal
+  - backend:
+      mcpRouter:
+        name: "mcp:router"
+        namespace: ""
+        target:
+          endpoints:
+            - matches:
+                - path:
+                    pathPrefix: /mcp
+                - path:
+                    pathPrefix: /.well-known/oauth-protected-resource/mcp
+                - path:
+                    pathPrefix: /.well-known/oauth-authorization-server/mcp
+                - path:
+                    pathPrefix: /sse
+                - path:
+                    pathPrefix: /.well-known/oauth-protected-resource/sse
+                - path:
+                    pathPrefix: /.well-known/oauth-authorization-server/sse
+              backend:
+                backend: "/mcp:/mcp"
+                inlinePolicies:
+                  - mcpAuthorization:
+                      rules:
+                        deny:
+                          - "mcp.tool.name == \"delete_db\""
+                weight: 1
+            - matches:
+                - path:
+                    pathPrefix: /eng/mcp
+                - path:
+                    pathPrefix: /.well-known/oauth-protected-resource/eng/mcp
+                - path:
+                    pathPrefix: /.well-known/oauth-authorization-server/eng/mcp
+              backend:
+                backend: "/mcp:/eng/mcp"
+                inlinePolicies:
+                  - mcpAuthorization:
+                      rules:
+                        deny:
+                          - "mcp.tool.name == \"delete_db\""
+                weight: 1
+            - matches:
+                - path:
+                    pathPrefix: /sales/mcp
+                - path:
+                    pathPrefix: /.well-known/oauth-protected-resource/sales/mcp
+                - path:
+                    pathPrefix: /.well-known/oauth-authorization-server/sales/mcp
+              backend:
+                backend: "/mcp:/sales/mcp"
+                inlinePolicies:
+                  - mcpAuthorization:
+                      rules:
+                        allow:
+                          - "jwt.team == \"sales\""
+                  - mcpAuthorization:
+                      rules:
+                        deny:
+                          - "mcp.tool.name == \"delete_db\""
+                weight: 1
+route_groups: []
 workloads: []
 services: []

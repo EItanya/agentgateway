@@ -48,7 +48,7 @@ pub(crate) fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a s
 }
 
 /// Check if a RouteMatch matches the given request (path, method, headers, query).
-fn matches_request(m: &RouteMatch, request: &Request) -> bool {
+pub(crate) fn matches_request(m: &RouteMatch, request: &Request) -> bool {
 	let request_path =
 		if request.method() == ::http::Method::CONNECT && request.uri().path().is_empty() {
 			"/"

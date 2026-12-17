@@ -93,7 +93,7 @@ pub(crate) enum RequestProtocol {
 
 fn classify_request_protocol(req: &mut Request, backend: &Backend) -> RequestProtocol {
 	match backend {
-		Backend::MCP(_, _) => {
+		Backend::MCP(_, _) | Backend::MCPRouter(_, _) => {
 			if mcp::auth::is_well_known_endpoint(req.uri().path()) {
 				req.extensions_mut().insert(mcp::auth::ReservedOAuthPath);
 				RequestProtocol::Http
@@ -2716,6 +2716,19 @@ async fn make_backend_call(
 		base_policies = Arc::new(base_policies.as_ref().clone().merge(concrete_policies));
 		resolved_backend = Box::new(selected_backend.backend.backend);
 		resolved_backend.as_ref()
+	} else if let Backend::MCPRouter(_, router) = backend {
+		// PROOF OF CONCEPT: the MCP server is chosen by the request path.
+		let endpoint = router.resolve(&req).ok_or(ProxyError::RouteNotFound)?;
+		let selected_backend = resolve_backend(endpoint, inputs.as_ref())?;
+		let endpoint_policies = get_backend_policies(
+			inputs.as_ref(),
+			&selected_backend.backend,
+			&selected_backend.inline_policies,
+			route_path.clone(),
+		);
+		base_policies = Arc::new(base_policies.as_ref().clone().merge(endpoint_policies));
+		resolved_backend = Box::new(selected_backend.backend.backend);
+		resolved_backend.as_ref()
 	} else {
 		backend
 	};
@@ -3001,6 +3014,7 @@ async fn make_backend_call(
 			));
 		},
 		Backend::LLMRouter(_, _) => unreachable!("LLMRouter is resolved before backend calls"),
+		Backend::MCPRouter(_, _) => unreachable!("MCPRouter is resolved before backend calls"),
 		Backend::Invalid => return Err(ProxyError::BackendDoesNotExist),
 	};
 	log.add(|l| l.health_policy = backend_call.backend_policies.health.clone());
@@ -3603,6 +3617,7 @@ fn build_connect_backend_call(
 		Backend::Invalid => Err(ProxyError::BackendDoesNotExist),
 		Backend::AI(_, _)
 		| Backend::LLMRouter(_, _)
+		| Backend::MCPRouter(_, _)
 		| Backend::MCP(_, _)
 		| Backend::Aws(_, _)
 		| Backend::Internal(_, _) => Err(ProxyError::InvalidBackendType),

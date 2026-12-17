@@ -3171,19 +3171,16 @@ frontendPolicies:
 		.unwrap();
 }
 
-fn route_group_keys(normalized: &NormalizedLocalConfig, group: &str) -> Vec<String> {
-	normalized
-		.route_groups
-		.iter()
-		.find(|(key, _)| key.as_str() == group)
-		.map(|(_, routes)| routes.iter().map(|route| route.key.to_string()).collect())
-		.unwrap_or_else(|| panic!("no route group {group}"))
+fn has_mcp_router(normalized: &NormalizedLocalConfig) -> bool {
+	normalized.backends.iter().any(
+		|backend| matches!(&backend.backend, Backend::MCPRouter(name, _) if name.name.as_str() == "mcp:router"),
+	)
 }
 
-/// PROOF OF CONCEPT: the `mcp:router` route group holds the routes of the `mcp:` section, and
-/// `routeGroup: mcp:router` delegates a route to it.
+/// PROOF OF CONCEPT: the `mcp:` section defines the backend `mcp:router`, as the `llm:` section
+/// defines `llm:router`, and a route on another listener names it.
 #[tokio::test]
-async fn mcp_section_routes_are_published_as_a_route_group() {
+async fn mcp_section_defines_the_mcp_router_backend() {
 	let normalized = normalize_test_yaml(
 		r#"
 gateways:
@@ -3208,25 +3205,22 @@ binds:
       hostnames:
       - mcp.internal
       backends:
-      - routeGroup: mcp:router
+      - backend: mcp:router
 "#,
 	)
 	.await
-	.expect("config with a route that delegates to mcp:router should load");
+	.expect("config with a route to mcp:router should load");
 
-	assert_eq!(
-		route_group_keys(&normalized, "mcp:router"),
-		["mcp:/time/mcp", "mcp:/settings-only/mcp"]
-	);
+	assert!(has_mcp_router(&normalized));
 	let route = normalized
 		.listener_routes
 		.iter()
 		.flat_map(|(_, routes)| routes)
 		.find(|route| route.name.name.as_str() == "mcp-internal")
-		.expect("the delegating route");
+		.expect("the route to the router");
 	assert!(matches!(
 		&route.backends[0].target,
-		RouteBackendTarget::RouteGroup(group) if group.as_str() == "mcp:router"
+		RouteBackendTarget::Backend(name) if name.as_str() == "/mcp:router"
 	));
 	// The section's own routes are unchanged: every endpoint is still served on its gateway.
 	let attached = normalized
@@ -3277,28 +3271,8 @@ mcp:
 			.collect::<Vec<_>>(),
 		["127.0.0.1:15400"]
 	);
-	assert_eq!(route_group_keys(&normalized, "mcp:router"), ["mcp:default"]);
+	assert!(has_mcp_router(&normalized));
 	assert!(normalized.backends.iter().any(
 		|backend| matches!(&backend.backend, Backend::LLMRouter(name, _) if name.name.as_str() == "llm:router")
 	));
-}
-
-#[tokio::test]
-async fn mcp_router_route_group_name_is_reserved() {
-	let err = normalize_test_yaml(
-		r#"
-gateways:
-  catalog-loopback:
-    port: 15400
-mcp:
-  gateways: catalog-loopback
-routeGroups:
-- name: mcp:router
-  routes: []
-"#,
-	)
-	.await
-	.expect_err("a route group named mcp:router should be rejected");
-
-	assert!(err.to_string().contains("routeGroups.mcp:router"), "{err}");
 }
